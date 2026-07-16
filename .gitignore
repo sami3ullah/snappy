@@ -6,3 +6,6 @@ build/
 releases/
 .claude/
 coding-plans/
+
+# Snappy fork: local planning scratchpad (issues/tickets), not part of the tree
+.scratch/
