@@ -68,16 +68,17 @@ final class CompanionManager: ObservableObject {
     // Response text is now displayed inline on the cursor overlay via
     // streamingResponseText, so no separate response overlay manager is needed.
 
-    /// Base URL for the Cloudflare Worker proxy. All API requests route
-    /// through this so keys never ship in the app binary.
-    private static let workerBaseURL = "https://your-worker-name.your-subdomain.workers.dev"
+    /// Base URL for the Endpoint Contract. Read from configuration so the Shell
+    /// can point at either the local Sidecar (default) or the deployed cloud
+    /// Worker without any other change. Keys never ship in the app binary.
+    private static var endpointBaseURL: String { SnappyEndpointConfiguration.baseURL }
 
     private lazy var claudeAPI: ClaudeAPI = {
-        return ClaudeAPI(proxyURL: "\(Self.workerBaseURL)/chat", model: selectedModel)
+        return ClaudeAPI(proxyURL: "\(Self.endpointBaseURL)/chat", model: selectedModel)
     }()
 
     private lazy var elevenLabsTTSClient: ElevenLabsTTSClient = {
-        return ElevenLabsTTSClient(proxyURL: "\(Self.workerBaseURL)/tts")
+        return ElevenLabsTTSClient(proxyURL: "\(Self.endpointBaseURL)/tts")
     }()
 
     /// Conversation history so Claude remembers prior exchanges within a session.
