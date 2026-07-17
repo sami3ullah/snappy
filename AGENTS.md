@@ -36,7 +36,28 @@ The app never calls external APIs directly. All requests go through a Cloudflare
 Worker secrets: `ANTHROPIC_API_KEY`, `ASSEMBLYAI_API_KEY`, `ELEVENLABS_API_KEY`
 Worker vars: `ELEVENLABS_VOICE_ID`
 
+### Local Sidecar (`sidecar/`)
+
+Snappy answers the same Endpoint Contract from a **local Node/TypeScript Sidecar** (`http://127.0.0.1:8765`) instead of the remote Worker. The Shell's endpoint base URL (`SnappyEndpointConfiguration`) defaults to the local Sidecar, so the same three routes now run on-device. The cloud Provider path in the Sidecar is ported nearly verbatim from `worker/src/index.ts`; the Worker stays deployable to Cloudflare unchanged. (spec ADR-0011, ADR-0012 step 4)
+
+The Sidecar is a router: it maps each Endpoint Contract request onto the configured Provider. The one internal seam is the **Provider → Runtime call** (`UpstreamFetch`), injected so the Endpoint Contract integration tests can stub the Runtime boundary (spec Seam 1). Cloud Providers are **credentials-gated**: with no key present a route answers `503` without touching the network. This slice wires only the cloud Providers (the cloud-green baseline); local Providers/Runtimes come in later slices behind the same contract.
+
+Sidecar env: `SNAPPY_SIDECAR_PORT` (default 8765), `SNAPPY_SHELL_PID` (Shell's pid, for crash teardown), plus the cloud keys above. Keys arrive via the environment for now; the Keychain-backed config is a later slice.
+
+```bash
+cd sidecar
+npm install
+npm test            # Endpoint Contract integration tests (Seam 1) + config unit tests
+npm run typecheck
+npm run build       # tsc -> dist/
+npm run dev         # run from source via tsx
+```
+
+To run the cloud-green baseline against a dev checkout, point the Shell at the built Sidecar with Info.plist overrides `SnappySidecarNodePath` (absolute `node` path) and `SnappySidecarScriptPath` (absolute path to `sidecar/dist/index.js`). Bundling a self-contained Sidecar binary into the `.app` is a later packaging slice.
+
 ### Key Architecture Decisions
+
+**Shell owns the process tree**: On launch the Shell spawns the Sidecar as a child (`SidecarProcessManager`), and on quit sends SIGTERM then SIGKILL. On a Shell *crash* the Shell can't run teardown, so the Sidecar watches the Shell's pid (`SNAPPY_SHELL_PID`) and exits when the Shell disappears (parent-death watchdog). The Shell owns the Sidecar; the Sidecar owns any Runtimes it spawns - so killing the Sidecar collapses the whole tree. The Shell only spawns a Sidecar when configured for the local endpoint (a build pointed at the remote Worker has no local process to own). (spec ADR-0006, ADR-0013)
 
 **Menu Bar Panel Pattern**: The companion panel uses `NSStatusItem` for the menu bar icon and a custom borderless `NSPanel` for the floating control panel. This gives full control over appearance (dark, rounded corners, custom shadow) and avoids the standard macOS menu/popover chrome. The panel is non-activating so it doesn't steal focus. A global event monitor auto-dismisses it on outside clicks.
 
@@ -74,7 +95,16 @@ Worker vars: `ELEVENLABS_VOICE_ID`
 | `ClickyAnalytics.swift` | ~121 | PostHog analytics integration for usage tracking. |
 | `WindowPositionManager.swift` | ~262 | Window placement logic, Screen Recording permission flow, and accessibility permission helpers. |
 | `AppBundleConfiguration.swift` | ~28 | Runtime configuration reader for keys stored in the app bundle Info.plist. |
-| `worker/src/index.ts` | ~142 | Cloudflare Worker proxy. Three routes: `/chat` (Claude), `/tts` (ElevenLabs), `/transcribe-token` (AssemblyAI temp token). |
+| `SnappyEndpointConfiguration.swift` | ~57 | Resolves the Endpoint Contract base URL the Shell talks to (`/chat`, `/tts`, `/transcribe-token`). Defaults to the local Sidecar; an Info.plist key can override it to the remote Worker. Exposes whether the Shell is in local-Sidecar mode. |
+| `SidecarProcessManager.swift` | ~200 | Shell-side process-tree owner. Spawns the Node Sidecar as a child on launch (only in local-Sidecar mode), forwards port/pid/cloud keys via env, and tears it down (SIGTERM→SIGKILL) on quit. Resolves the Node binary and Sidecar script from Info.plist overrides or bundled Resources. |
+| `worker/src/index.ts` | ~142 | Cloudflare Worker proxy. Three routes: `/chat` (Claude), `/tts` (ElevenLabs), `/transcribe-token` (AssemblyAI temp token). Ported into the Sidecar as the cloud Provider path; still deployable to Cloudflare unchanged. |
+| `sidecar/src/server.ts` | ~120 | Sidecar HTTP server. Routes the three Endpoint Contract POSTs onto injected handlers and streams each handler's web `Response` back to the socket (SSE pass-through). Transport only, no Provider logic. |
+| `sidecar/src/providers/cloudProviders.ts` | ~180 | Cloud Provider path ported from the Worker. Credentials-gated handlers for `/chat` (Anthropic), `/tts` (ElevenLabs), `/transcribe-token` (AssemblyAI), reaching upstream through the injectable `UpstreamFetch` seam. |
+| `sidecar/src/config.ts` | ~65 | Reads Sidecar config (port + cloud keys + voice) from the environment; empty values are treated as absent so cloud Providers stay credentials-gated. |
+| `sidecar/src/runtimeGateway.ts` | ~15 | Defines `UpstreamFetch`, the one internal seam (Provider → Runtime call) the Endpoint Contract tests stub. |
+| `sidecar/src/parentWatchdog.ts` | ~70 | Parent-death watchdog: exits the Sidecar when the Shell's pid disappears, so a Shell crash never orphans the process tree. |
+| `sidecar/src/index.ts` | ~50 | Sidecar entry point. Wires cloud Providers to the real `fetch`, starts the server, arms the watchdog, handles SIGTERM/SIGINT. |
+| `sidecar/test/endpointContract.test.ts` | ~285 | Endpoint Contract integration tests (Seam 1): boot the real Sidecar, stub the Runtime boundary, fire real HTTP at all three routes; assert canonical SSE (incl. Point Tags), audio, token, error forwarding, and credentials-gating. |
 
 ## Build & Run
 

@@ -1,0 +1,21 @@
+{
+  "name": "snappy-sidecar",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Snappy Sidecar: local Node/TypeScript server answering the Endpoint Contract (/chat, /tts, /transcribe-token), ported from clicky's Cloudflare Worker.",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.10",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^3.2.4"
+  }
+}

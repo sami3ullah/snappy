@@ -29,6 +29,14 @@ enum SnappyEndpointConfiguration {
         resolveBaseURL(configuredValue: AppBundleConfiguration.stringValue(forKey: baseURLInfoPlistKey))
     }
 
+    /// Whether the Shell is pointed at the local Sidecar rather than an external
+    /// endpoint (e.g. the deployed cloud Worker). The Shell only owns and spawns
+    /// the Sidecar process when this is true; a build configured to talk to the
+    /// remote Worker has no local process to manage.
+    static var isConfiguredForLocalSidecar: Bool {
+        baseURL == defaultLocalSidecarBaseURL
+    }
+
     /// Resolves the endpoint base URL from an optionally-configured value,
     /// falling back to the local Sidecar when nothing usable is configured.
     ///
