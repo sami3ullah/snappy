@@ -47,6 +47,14 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
         // it. The Shell owns this process tree and tears it down on quit/crash.
         sidecarProcessManager.start()
 
+        // Changing a cloud API key must reach the Sidecar's environment, which is
+        // only read at spawn - so a credential change restarts the Sidecar.
+        // Provider / Model Slot / Voice changes reconcile via the watched config
+        // file and need no restart.
+        companionManager.onCloudCredentialsChanged = { [weak sidecarProcessManager] in
+            sidecarProcessManager?.restart()
+        }
+
         menuBarPanelManager = MenuBarPanelManager(companionManager: companionManager)
         companionManager.start()
         // Auto-open the panel if the user still needs to do something:

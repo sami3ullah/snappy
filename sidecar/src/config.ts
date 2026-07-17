@@ -18,6 +18,14 @@ export interface SidecarConfig {
   elevenLabsApiKey?: string;
   /** ElevenLabs Voice the `/tts` route synthesizes with. */
   elevenLabsVoiceId?: string;
+  /**
+   * Absolute path to the human-readable routing config file (Provider + Model
+   * Slot + Voice per Capability) the Shell writes into Application Support. Absent
+   * (e.g. standalone dev runs before the Shell writes one) -> the Sidecar uses the
+   * cloud-green defaults. This file holds NO secrets - keys stay in the Keychain
+   * and arrive as the fields above. (spec ADR-0008)
+   */
+  configFilePath?: string;
 }
 
 /** Default port. Must match `SnappyEndpointConfiguration.defaultLocalSidecarPort` in the Shell. */
@@ -36,6 +44,7 @@ export function readConfigFromEnvironment(environment: NodeJS.ProcessEnv): Sidec
     assemblyAiApiKey: nonEmptyOrUndefined(environment.ASSEMBLYAI_API_KEY),
     elevenLabsApiKey: nonEmptyOrUndefined(environment.ELEVENLABS_API_KEY),
     elevenLabsVoiceId: nonEmptyOrUndefined(environment.ELEVENLABS_VOICE_ID),
+    configFilePath: nonEmptyOrUndefined(environment.SNAPPY_CONFIG_PATH),
   };
 }
 

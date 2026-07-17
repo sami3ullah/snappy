@@ -1,0 +1,350 @@
+//
+//  SnappyCapabilitySettingsView.swift
+//  leanring-buddy
+//
+//  The persistent Settings surface (ADR-0008, spec user story 33): per-Capability
+//  control over Provider (Local / Cloud), Model Slot, and - for Speech - Voice,
+//  always reachable from the menu bar panel rather than only at first run. Cloud
+//  Providers are greyed out until their key is present (credentials-gating), and a
+//  memory-heavy selection warns before it is applied rather than being blocked.
+//
+//  The view is a thin shell over `CompanionManager`, which owns the routing
+//  configuration, the Keychain, and reconciliation. All the gating and memory
+//  rules live in pure, unit-tested types (`SnappyProviderAvailability`,
+//  `SnappyMemoryBudget`); this view only renders them.
+//
+
+import SwiftUI
+
+struct SnappyCapabilitySettingsView: View {
+    @ObservedObject var companionManager: CompanionManager
+
+    /// Draft text for each cloud API key field, before the user saves it into the
+    /// Keychain. Never persisted here.
+    @State private var draftCredentialInputs: [SnappyCloudCredential: String] = [:]
+
+    /// Draft text for the Speech Voice field, committed on submit rather than on
+    /// every keystroke so a config write (and the Sidecar's reconcile) happens once
+    /// per edit, not per character.
+    @State private var speechVoiceDraft: String = ""
+
+    /// A selection awaiting the user's confirmation because it crossed the memory
+    /// budget, plus the warning to show. Applying is the user's call (ADR-0006).
+    @State private var pendingMemoryWarning: PendingMemoryWarning?
+
+    private struct PendingMemoryWarning: Identifiable {
+        let id = UUID()
+        let capability: SnappyCapability
+        let selection: SnappyCapabilitySelection
+        let message: String
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            capabilitiesSection
+            Divider().background(DS.Colors.borderSubtle)
+            cloudKeysSection
+        }
+        .alert(item: $pendingMemoryWarning) { warning in
+            Alert(
+                title: Text("Memory-heavy selection"),
+                message: Text(warning.message),
+                primaryButton: .default(Text("Apply anyway")) {
+                    companionManager.updateSelection(warning.selection, for: warning.capability)
+                },
+                secondaryButton: .cancel(Text("Cancel"))
+            )
+        }
+    }
+
+    // MARK: - Per-Capability selection
+
+    private var capabilitiesSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            sectionHeader("CAPABILITIES")
+            ForEach(SnappyCapability.allCases, id: \.self) { capability in
+                capabilityRow(for: capability)
+            }
+        }
+    }
+
+    private func capabilityRow(for capability: SnappyCapability) -> some View {
+        let selection = companionManager.routingConfiguration.selection(for: capability)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(displayName(for: capability))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(DS.Colors.textSecondary)
+                Spacer()
+                providerPicker(for: capability, selection: selection)
+            }
+
+            if let modelOrVoiceControl = secondaryControl(for: capability, selection: selection) {
+                modelOrVoiceControl
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    /// The Local / Cloud picker. Each option is disabled unless it is selectable:
+    /// cloud needs its key present, local needs its Runtime wired (not yet).
+    private func providerPicker(for capability: SnappyCapability, selection: SnappyCapabilitySelection) -> some View {
+        HStack(spacing: 0) {
+            providerOptionButton(.local, for: capability, selection: selection)
+            providerOptionButton(.cloud, for: capability, selection: selection)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.white.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(DS.Colors.borderSubtle, lineWidth: 0.5)
+        )
+    }
+
+    private func providerOptionButton(
+        _ providerKind: SnappyProviderKind,
+        for capability: SnappyCapability,
+        selection: SnappyCapabilitySelection
+    ) -> some View {
+        let isSelected = selection.provider == providerKind
+        let isSelectable = companionManager.isProviderSelectable(providerKind, for: capability)
+        return Button(action: {
+            selectProvider(providerKind, for: capability)
+        }) {
+            Text(providerKind == .local ? "Local" : "Cloud")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(providerOptionColor(isSelected: isSelected, isSelectable: isSelectable))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isSelected ? Color.white.opacity(0.1) : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(!isSelectable)
+        .pointerCursor()
+        .help(isSelectable ? "" : unavailableReason(for: providerKind))
+    }
+
+    /// The Model Slot / Voice control beneath a Capability row, where choices
+    /// exist: Sonnet/Opus for cloud Reasoning, a Voice field for cloud Speech.
+    private func secondaryControl(
+        for capability: SnappyCapability,
+        selection: SnappyCapabilitySelection
+    ) -> AnyView? {
+        if capability == .reasoning, selection.provider == .cloud {
+            return AnyView(reasoningModelSlotPicker(selection: selection))
+        }
+        if capability == .speech, selection.provider == .cloud {
+            return AnyView(speechVoiceField(selection: selection))
+        }
+        return nil
+    }
+
+    private func reasoningModelSlotPicker(selection: SnappyCapabilitySelection) -> some View {
+        HStack(spacing: 8) {
+            Text("Model")
+                .font(.system(size: 11))
+                .foregroundColor(DS.Colors.textTertiary)
+            HStack(spacing: 0) {
+                modelSlotButton(label: "Sonnet", modelSlot: "claude-sonnet-4-6", selection: selection)
+                modelSlotButton(label: "Opus", modelSlot: "claude-opus-4-6", selection: selection)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.white.opacity(0.06))
+            )
+            Spacer()
+        }
+    }
+
+    private func modelSlotButton(label: String, modelSlot: String, selection: SnappyCapabilitySelection) -> some View {
+        let isSelected = selection.modelSlot == modelSlot
+        return Button(action: {
+            var updatedSelection = selection
+            updatedSelection.modelSlot = modelSlot
+            applySelection(updatedSelection, for: .reasoning)
+        }) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(isSelected ? DS.Colors.textPrimary : DS.Colors.textTertiary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isSelected ? Color.white.opacity(0.1) : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .pointerCursor()
+    }
+
+    private func speechVoiceField(selection: SnappyCapabilitySelection) -> some View {
+        HStack(spacing: 8) {
+            Text("Voice")
+                .font(.system(size: 11))
+                .foregroundColor(DS.Colors.textTertiary)
+            TextField("Voice id", text: $speechVoiceDraft)
+                .textFieldStyle(.plain)
+                .font(.system(size: 11))
+                .foregroundColor(DS.Colors.textSecondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.white.opacity(0.06))
+                )
+                .onAppear { speechVoiceDraft = selection.voice ?? "" }
+                .onSubmit { commitSpeechVoice(from: selection) }
+        }
+    }
+
+    /// Commits the drafted Speech Voice into the routing config (once, on submit).
+    private func commitSpeechVoice(from selection: SnappyCapabilitySelection) {
+        let trimmedVoice = speechVoiceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        var updatedSelection = selection
+        updatedSelection.voice = trimmedVoice.isEmpty ? nil : trimmedVoice
+        applySelection(updatedSelection, for: .speech)
+    }
+
+    // MARK: - Cloud API keys
+
+    private var cloudKeysSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader("CLOUD API KEYS")
+            Text("Stored in your Keychain, never in a file. A cloud option unlocks once its key is saved.")
+                .font(.system(size: 10))
+                .foregroundColor(DS.Colors.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(SnappyCloudCredential.allCases, id: \.self) { credential in
+                cloudKeyRow(for: credential)
+            }
+        }
+    }
+
+    private func cloudKeyRow(for credential: SnappyCloudCredential) -> some View {
+        let isPresent = companionManager.presentCloudCredentials.contains(credential)
+        return HStack(spacing: 8) {
+            SecureField(
+                isPresent ? "•••••••• (saved)" : "Paste \(displayName(for: credential)) key",
+                text: draftBinding(for: credential)
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: 11))
+            .foregroundColor(DS.Colors.textSecondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(Color.white.opacity(0.06))
+            )
+
+            Button(action: { saveDraftCredential(credential) }) {
+                Text("Save")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(DS.Colors.textOnAccent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(DS.Colors.accent))
+            }
+            .buttonStyle(.plain)
+            .pointerCursor()
+            .disabled((draftCredentialInputs[credential] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            if isPresent {
+                Button(action: { companionManager.setCloudCredential(nil, for: credential) }) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(DS.Colors.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .pointerCursor()
+                .help("Remove this key")
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    private func selectProvider(_ providerKind: SnappyProviderKind, for capability: SnappyCapability) {
+        var updatedSelection = companionManager.routingConfiguration.selection(for: capability)
+        guard updatedSelection.provider != providerKind else { return }
+        updatedSelection.provider = providerKind
+        applySelection(updatedSelection, for: capability)
+    }
+
+    /// The single path every selection control (Provider, Model Slot, Voice) goes
+    /// through, so the memory-budget check is never bypassed: a heavy combination
+    /// prompts a confirm-or-cancel alert rather than being blocked (ADR-0006);
+    /// anything else applies immediately.
+    private func applySelection(_ selection: SnappyCapabilitySelection, for capability: SnappyCapability) {
+        guard selection != companionManager.routingConfiguration.selection(for: capability) else { return }
+
+        let proposedConfiguration = companionManager.routingConfiguration.setting(selection, for: capability)
+        if let warningMessage = companionManager.memoryWarning(for: proposedConfiguration) {
+            pendingMemoryWarning = PendingMemoryWarning(
+                capability: capability,
+                selection: selection,
+                message: warningMessage
+            )
+            return
+        }
+        companionManager.updateSelection(selection, for: capability)
+    }
+
+    private func saveDraftCredential(_ credential: SnappyCloudCredential) {
+        let draftValue = (draftCredentialInputs[credential] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !draftValue.isEmpty else { return }
+        companionManager.setCloudCredential(draftValue, for: credential)
+        draftCredentialInputs[credential] = ""
+    }
+
+    private func draftBinding(for credential: SnappyCloudCredential) -> Binding<String> {
+        Binding(
+            get: { draftCredentialInputs[credential] ?? "" },
+            set: { draftCredentialInputs[credential] = $0 }
+        )
+    }
+
+    // MARK: - Display helpers
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 10, weight: .semibold, design: .rounded))
+            .foregroundColor(DS.Colors.textTertiary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func providerOptionColor(isSelected: Bool, isSelectable: Bool) -> Color {
+        if !isSelectable {
+            return DS.Colors.textTertiary.opacity(0.4)
+        }
+        return isSelected ? DS.Colors.textPrimary : DS.Colors.textTertiary
+    }
+
+    private func unavailableReason(for providerKind: SnappyProviderKind) -> String {
+        switch providerKind {
+        case .cloud: return "Add this Provider's API key to enable the cloud option."
+        case .local: return "The on-device option isn't available yet."
+        }
+    }
+
+    private func displayName(for capability: SnappyCapability) -> String {
+        switch capability {
+        case .reasoning: return "Reasoning"
+        case .transcription: return "Transcription"
+        case .speech: return "Speech"
+        }
+    }
+
+    private func displayName(for credential: SnappyCloudCredential) -> String {
+        switch credential {
+        case .anthropicApiKey: return "Anthropic"
+        case .assemblyAiApiKey: return "AssemblyAI"
+        case .elevenLabsApiKey: return "ElevenLabs"
+        }
+    }
+}

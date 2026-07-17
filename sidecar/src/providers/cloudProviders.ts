@@ -1,6 +1,10 @@
 import type { SidecarConfig } from "../config.js";
 import type { UpstreamFetch } from "../runtimeGateway.js";
-import type { EndpointContractHandlers } from "../server.js";
+import type {
+  ChatProviderHandler,
+  SpeechProviderHandler,
+  TranscribeTokenProviderHandler,
+} from "../capabilityRouter.js";
 
 /**
  * The cloud Provider path, ported nearly verbatim from clicky's Cloudflare
@@ -16,14 +20,25 @@ import type { EndpointContractHandlers } from "../server.js";
  * is not offered and the route answers 503 without touching the network (spec
  * ADR-0004). The upstream call goes through the injected `UpstreamFetch` so the
  * Endpoint Contract tests can stub the Runtime boundary.
+ *
+ * These handlers are registered as the `cloud` Provider for each Capability in
+ * the router (`capabilityRouter.ts`); the router selects among Providers per the
+ * routing config.
  */
+export interface CloudProviderHandlers {
+  handleChat: ChatProviderHandler;
+  handleTextToSpeech: SpeechProviderHandler;
+  handleTranscribeToken: TranscribeTokenProviderHandler;
+}
+
 export function createCloudProviders(
   config: SidecarConfig,
   upstreamFetch: UpstreamFetch,
-): EndpointContractHandlers {
+): CloudProviderHandlers {
   return {
     handleChat: (requestBody: string) => handleChat(config, upstreamFetch, requestBody),
-    handleTextToSpeech: (requestBody: string) => handleTextToSpeech(config, upstreamFetch, requestBody),
+    handleTextToSpeech: (requestBody: string, selectedVoice?: string) =>
+      handleTextToSpeech(config, upstreamFetch, requestBody, selectedVoice),
     handleTranscribeToken: () => handleTranscribeToken(config, upstreamFetch),
   };
 }
@@ -67,12 +82,16 @@ async function handleTextToSpeech(
   config: SidecarConfig,
   upstreamFetch: UpstreamFetch,
   requestBody: string,
+  selectedVoice: string | undefined,
 ): Promise<Response> {
   if (config.elevenLabsApiKey === undefined) {
     return credentialsMissingResponse("ElevenLabs");
   }
 
-  const voiceId = config.elevenLabsVoiceId ?? "";
+  // The Voice comes from the routing config (the user's Settings selection);
+  // the environment-provided voice id is the fallback for the cloud-green
+  // baseline before the Shell writes a config file.
+  const voiceId = selectedVoice ?? config.elevenLabsVoiceId ?? "";
   const upstreamResponse = await upstreamFetch(
     `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`,
     {

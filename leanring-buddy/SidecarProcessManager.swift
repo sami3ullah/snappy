@@ -34,14 +34,12 @@ final class SidecarProcessManager {
     /// bundled copy; primarily for running against a checkout during development.
     private static let scriptPathInfoPlistKey = "SnappySidecarScriptPath"
 
-    /// Environment variable names (cloud API keys plus the ElevenLabs voice id)
-    /// forwarded to the Sidecar for the cloud-green baseline (issue 03). Sourcing
-    /// the keys from the macOS Keychain is issue 04's job; until then the Shell
-    /// passes through whatever is present in its own environment.
-    private static let forwardedCloudConfigurationEnvironmentNames = [
-        "ANTHROPIC_API_KEY",
-        "ASSEMBLYAI_API_KEY",
-        "ELEVENLABS_API_KEY",
+    /// Non-secret environment values still forwarded from the Shell's own
+    /// environment as a development fallback. The cloud API keys are no longer
+    /// forwarded from here - they come from the Keychain (issue 04). Only the
+    /// ElevenLabs voice id remains, as a fallback the Sidecar uses when the routing
+    /// config file doesn't specify a Speech Voice yet.
+    private static let forwardedEnvironmentFallbackNames = [
         "ELEVENLABS_VOICE_ID",
     ]
 
@@ -49,6 +47,15 @@ final class SidecarProcessManager {
     private static let gracefulShutdownTimeout: TimeInterval = 3.0
 
     private var sidecarProcess: Process?
+
+    /// Reads the cloud API keys the Sidecar needs from the Keychain (issue 04). The
+    /// keys never touch the config file; the Shell forwards them via the Sidecar's
+    /// environment at spawn.
+    private let keychainStore = SnappyKeychainStore()
+
+    /// Locates the routing config file so the Shell can forward its path to the
+    /// Sidecar and ensure it exists before the Sidecar starts watching it.
+    private let configurationStore = SnappyConfigurationStore()
 
     // MARK: - Lifecycle
 
@@ -65,6 +72,11 @@ final class SidecarProcessManager {
             print("🧩 Sidecar: already running, ignoring duplicate start")
             return
         }
+
+        // Make sure a routing config file exists before the Sidecar starts
+        // watching it, so a first-run launch has the cloud-green defaults on disk
+        // for both sides to agree on.
+        ensureConfigurationFileExists()
 
         guard let nodeLauncher = resolveNodeLauncher() else {
             print("⚠️ Sidecar: could not locate the Node executable; Sidecar not started")
@@ -121,6 +133,17 @@ final class SidecarProcessManager {
         sidecarProcess = nil
     }
 
+    /// Restarts the Sidecar so a changed set of cloud credentials reaches its
+    /// environment. Provider / Model Slot / Voice changes never need this - the
+    /// Sidecar watches the config file for those - but keys are read from the
+    /// environment at spawn, so adding or removing one is reconciled by a restart.
+    func restart() {
+        guard SnappyEndpointConfiguration.isConfiguredForLocalSidecar else { return }
+        print("🧩 Sidecar: restarting to pick up changed credentials")
+        terminate()
+        start()
+    }
+
     // MARK: - Environment
 
     private func buildSidecarEnvironment() -> [String: String] {
@@ -133,16 +156,42 @@ final class SidecarProcessManager {
         // tear itself down even when the Shell can't run any cleanup.
         environment["SNAPPY_SHELL_PID"] = String(ProcessInfo.processInfo.processIdentifier)
 
-        // Cloud configuration for the cloud-green baseline is forwarded from the
-        // Shell's environment as-is; any absent keys simply leave the corresponding
-        // cloud Provider credentials-gated off in the Sidecar.
-        for configurationEnvironmentName in Self.forwardedCloudConfigurationEnvironmentNames {
-            if let value = ProcessInfo.processInfo.environment[configurationEnvironmentName] {
-                environment[configurationEnvironmentName] = value
+        // Tell the Sidecar where the routing config file lives so both sides read
+        // the same one and the Sidecar can watch it for changes.
+        environment["SNAPPY_CONFIG_PATH"] = configurationStore.configurationFileURL.path
+
+        // Cloud API keys come from the Keychain (issue 04), never the config file.
+        // An absent key simply leaves that cloud Provider credentials-gated off.
+        for credential in SnappyCloudCredential.allCases {
+            if let value = keychainStore.value(for: credential) {
+                environment[credential.sidecarEnvironmentName] = value
+            } else {
+                // Ensure a stale key inherited from the Shell's own environment
+                // never leaks in; the Keychain is the sole source of keys.
+                environment.removeValue(forKey: credential.sidecarEnvironmentName)
+            }
+        }
+
+        // Non-secret dev fallbacks (e.g. the ElevenLabs voice id) pass through.
+        for fallbackEnvironmentName in Self.forwardedEnvironmentFallbackNames {
+            if let value = ProcessInfo.processInfo.environment[fallbackEnvironmentName] {
+                environment[fallbackEnvironmentName] = value
             }
         }
 
         return environment
+    }
+
+    /// Writes the cloud-green default config file if none exists yet, so the
+    /// Sidecar has a file to read and watch from its very first launch.
+    private func ensureConfigurationFileExists() {
+        let configurationFileURL = configurationStore.configurationFileURL
+        guard !FileManager.default.fileExists(atPath: configurationFileURL.path) else { return }
+        do {
+            try configurationStore.save(.cloudDefaults)
+        } catch {
+            print("⚠️ Sidecar: failed to write initial routing config: \(error)")
+        }
     }
 
     // MARK: - Resolution

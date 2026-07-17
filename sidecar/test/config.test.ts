@@ -10,6 +10,7 @@ describe("readConfigFromEnvironment", () => {
       ASSEMBLYAI_API_KEY: "assemblyai",
       ELEVENLABS_API_KEY: "elevenlabs",
       ELEVENLABS_VOICE_ID: "voice",
+      SNAPPY_CONFIG_PATH: "/Library/Application Support/Snappy/config.json",
     });
 
     expect(config).toEqual({
@@ -18,6 +19,7 @@ describe("readConfigFromEnvironment", () => {
       assemblyAiApiKey: "assemblyai",
       elevenLabsApiKey: "elevenlabs",
       elevenLabsVoiceId: "voice",
+      configFilePath: "/Library/Application Support/Snappy/config.json",
     });
   });
 

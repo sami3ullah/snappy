@@ -108,13 +108,91 @@ final class CompanionManager: ObservableObject {
     /// Used by the panel to show accurate status text ("Active" vs "Ready").
     @Published private(set) var isOverlayVisible: Bool = false
 
-    /// The Claude model used for voice responses. Persisted to UserDefaults.
-    @Published var selectedModel: String = UserDefaults.standard.string(forKey: "selectedClaudeModel") ?? "claude-sonnet-4-6"
+    /// The Claude model used for voice responses. Kept in sync with the routing
+    /// configuration's cloud Reasoning Model Slot (the single source of truth) and
+    /// mirrored to UserDefaults for the legacy model picker.
+    @Published var selectedModel: String
 
+    /// Legacy entry point for the panel's quick model picker. The Claude model is
+    /// just the cloud Reasoning Model Slot, so this routes through the single
+    /// `updateSelection` path (which keeps `selectedModel`, `claudeAPI.model`, and
+    /// UserDefaults in sync) rather than writing those mirrors itself.
     func setSelectedModel(_ model: String) {
-        selectedModel = model
-        UserDefaults.standard.set(model, forKey: "selectedClaudeModel")
-        claudeAPI.model = model
+        var reasoningSelection = routingConfiguration.reasoning
+        reasoningSelection.modelSlot = model
+        updateSelection(reasoningSelection, for: .reasoning)
+    }
+
+    // MARK: - Snappy routing configuration (ADR-0008)
+
+    /// Persists the per-Capability Provider / Model Slot / Voice selections to the
+    /// human-readable config file the Sidecar reads. The Sidecar watches that file
+    /// and reconciles routing with no restart (spec: "changing a Setting reconciles
+    /// the running process tree").
+    let snappyConfigurationStore = SnappyConfigurationStore()
+
+    /// Holds the cloud API keys in the macOS Keychain - never in the config file.
+    let snappyKeychainStore = SnappyKeychainStore()
+
+    /// The live routing configuration shown and edited in Settings, loaded from the
+    /// config file (falling back to the cloud-green defaults on first run).
+    @Published private(set) var routingConfiguration: SnappyRoutingConfiguration
+
+    /// Which cloud credentials are currently present, driving credentials-gating in
+    /// Settings (a cloud Provider is unselectable until its key exists).
+    @Published private(set) var presentCloudCredentials: Set<SnappyCloudCredential>
+
+    /// Invoked when a cloud credential is added or removed. The Sidecar receives
+    /// keys through its environment at spawn, so a key change needs a Sidecar
+    /// restart to take effect; the app delegate wires this to a Sidecar restart.
+    var onCloudCredentialsChanged: (() -> Void)?
+
+    /// Whether a Provider kind can be selected for a Capability given the keys
+    /// currently present. Settings uses this to grey out unavailable options.
+    func isProviderSelectable(_ providerKind: SnappyProviderKind, for capability: SnappyCapability) -> Bool {
+        SnappyProviderAvailability.isSelectable(providerKind, for: capability, presentCredentials: presentCloudCredentials)
+    }
+
+    /// Applies a Capability's selection: updates the in-memory config, persists it
+    /// to the config file (which reconciles the Sidecar), and keeps the legacy
+    /// Reasoning model picker in sync. Silent when the selection is unchanged.
+    func updateSelection(_ selection: SnappyCapabilitySelection, for capability: SnappyCapability) {
+        let updatedConfiguration = routingConfiguration.setting(selection, for: capability)
+        guard updatedConfiguration != routingConfiguration else { return }
+        routingConfiguration = updatedConfiguration
+        persistRoutingConfiguration()
+
+        // Keep the ClaudeAPI model aligned when cloud Reasoning's Slot changes.
+        if capability == .reasoning, selection.provider == .cloud, claudeAPI.model != selection.modelSlot {
+            claudeAPI.model = selection.modelSlot
+            selectedModel = selection.modelSlot
+            UserDefaults.standard.set(selection.modelSlot, forKey: "selectedClaudeModel")
+        }
+    }
+
+    /// A memory warning to show before applying `proposedConfiguration`, or `nil`
+    /// when the combination fits comfortably. Warns rather than blocks (ADR-0006).
+    func memoryWarning(for proposedConfiguration: SnappyRoutingConfiguration) -> String? {
+        SnappyMemoryBudget.warningMessage(
+            for: proposedConfiguration,
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory
+        )
+    }
+
+    /// Stores (or clears) a cloud credential in the Keychain, refreshes gating, and
+    /// asks the Shell to restart the Sidecar so the new key reaches its environment.
+    func setCloudCredential(_ value: String?, for credential: SnappyCloudCredential) {
+        snappyKeychainStore.setValue(value, for: credential)
+        presentCloudCredentials = snappyKeychainStore.presentCredentials()
+        onCloudCredentialsChanged?()
+    }
+
+    private func persistRoutingConfiguration() {
+        do {
+            try snappyConfigurationStore.save(routingConfiguration)
+        } catch {
+            print("⚠️ Snappy: failed to write routing config: \(error)")
+        }
     }
 
     /// User preference for whether the Clicky cursor should be shown.
@@ -170,6 +248,27 @@ final class CompanionManager: ObservableObject {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONSerialization.data(withJSONObject: ["email": trimmedEmail])
             _ = try? await URLSession.shared.data(for: request)
+        }
+    }
+
+    init() {
+        // Load the routing config from disk, then migrate any legacy UserDefaults
+        // model choice into it so the Reasoning Model Slot has one source of truth.
+        let onDiskConfiguration = snappyConfigurationStore.load()
+        var effectiveConfiguration = onDiskConfiguration
+        if let migratedReasoningModel = UserDefaults.standard.string(forKey: "selectedClaudeModel"),
+           effectiveConfiguration.reasoning.provider == .cloud,
+           effectiveConfiguration.reasoning.modelSlot != migratedReasoningModel {
+            effectiveConfiguration.reasoning.modelSlot = migratedReasoningModel
+        }
+        routingConfiguration = effectiveConfiguration
+        selectedModel = effectiveConfiguration.reasoning.modelSlot
+        presentCloudCredentials = snappyKeychainStore.presentCredentials()
+
+        // Persist only if the migration actually changed something, so a returning
+        // clicky user's model choice survives without rewriting the file each launch.
+        if effectiveConfiguration != onDiskConfiguration {
+            try? snappyConfigurationStore.save(effectiveConfiguration)
         }
     }
 

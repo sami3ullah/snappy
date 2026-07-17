@@ -13,6 +13,9 @@ import SwiftUI
 struct CompanionPanelView: View {
     @ObservedObject var companionManager: CompanionManager
     @State private var emailInput: String = ""
+    /// Whether the persistent Snappy Settings surface (per-Capability Provider /
+    /// Model Slot / Voice + cloud keys) is showing in place of the normal panel.
+    @State private var isShowingSnappySettings: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -21,49 +24,62 @@ struct CompanionPanelView: View {
                 .background(DS.Colors.borderSubtle)
                 .padding(.horizontal, 16)
 
-            permissionsCopySection
-                .padding(.top, 16)
-                .padding(.horizontal, 16)
-
-            if companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted {
-                Spacer()
-                    .frame(height: 12)
-
-                modelPickerRow
+            if isShowingSnappySettings && companionManager.hasCompletedOnboarding {
+                // The persistent Settings surface: per-Capability Provider / Model
+                // Slot / Voice pickers and cloud API keys. Always reachable after
+                // first run (not first-run-only), even if a permission was revoked.
+                // Scrollable so it fits the fixed-width menu bar panel.
+                ScrollView {
+                    SnappyCapabilitySettingsView(companionManager: companionManager)
+                        .padding(.top, 16)
+                        .padding(.horizontal, 16)
+                }
+                .frame(maxHeight: 420)
+            } else {
+                permissionsCopySection
+                    .padding(.top, 16)
                     .padding(.horizontal, 16)
-            }
 
-            if !companionManager.allPermissionsGranted {
-                Spacer()
-                    .frame(height: 16)
+                if companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted {
+                    Spacer()
+                        .frame(height: 12)
 
-                settingsSection
-                    .padding(.horizontal, 16)
-            }
+                    modelPickerRow
+                        .padding(.horizontal, 16)
+                }
 
-            if !companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted {
-                Spacer()
-                    .frame(height: 16)
+                if !companionManager.allPermissionsGranted {
+                    Spacer()
+                        .frame(height: 16)
 
-                startButton
-                    .padding(.horizontal, 16)
-            }
+                    settingsSection
+                        .padding(.horizontal, 16)
+                }
 
-            // Show Clicky toggle — hidden for now
-            // if companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted {
-            //     Spacer()
-            //         .frame(height: 16)
-            //
-            //     showClickyCursorToggleRow
-            //         .padding(.horizontal, 16)
-            // }
+                if !companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted {
+                    Spacer()
+                        .frame(height: 16)
 
-            if companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted {
-                Spacer()
-                    .frame(height: 16)
+                    startButton
+                        .padding(.horizontal, 16)
+                }
 
-                dmFarzaButton
-                    .padding(.horizontal, 16)
+                // Show Clicky toggle - hidden for now
+                // if companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted {
+                //     Spacer()
+                //         .frame(height: 16)
+                //
+                //     showClickyCursorToggleRow
+                //         .padding(.horizontal, 16)
+                // }
+
+                if companionManager.hasCompletedOnboarding && companionManager.allPermissionsGranted {
+                    Spacer()
+                        .frame(height: 16)
+
+                    dmFarzaButton
+                        .padding(.horizontal, 16)
+                }
             }
 
             Spacer()
@@ -102,6 +118,24 @@ struct CompanionPanelView: View {
             Text(statusText)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(DS.Colors.textTertiary)
+
+            if companionManager.hasCompletedOnboarding {
+                Button(action: {
+                    isShowingSnappySettings.toggle()
+                }) {
+                    Image(systemName: isShowingSnappySettings ? "gearshape.fill" : "gearshape")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(isShowingSnappySettings ? DS.Colors.textPrimary : DS.Colors.textTertiary)
+                        .frame(width: 20, height: 20)
+                        .background(
+                            Circle()
+                                .fill(Color.white.opacity(0.08))
+                        )
+                }
+                .buttonStyle(.plain)
+                .pointerCursor()
+                .help("Settings")
+            }
 
             Button(action: {
                 NotificationCenter.default.post(name: .clickyDismissPanel, object: nil)
