@@ -48,6 +48,9 @@ import { ProvisioningOrchestrator } from "./provisioning/orchestrator.js";
 import { PROVISIONING_MANIFEST } from "./provisioning/manifest.js";
 import { createNodeProvisioningGateways } from "./provisioning/nodeGateways.js";
 import { createProvisioningHttpHandlers } from "./provisioning/httpHandlers.js";
+import { InstalledPinStore } from "./provisioning/pinStore.js";
+import { MODEL_UPDATE_CATALOG } from "./provisioning/updateCatalog.js";
+import { createModelUpdateHttpHandlers } from "./provisioning/modelUpdateHttpHandlers.js";
 import { startParentDeathWatchdog } from "./parentWatchdog.js";
 import { createSidecarServer, type EndpointContractHandlers } from "./server.js";
 
@@ -79,11 +82,32 @@ function main(): void {
   // one managed directory, and caches per-Runtime readiness so a Provider reports
   // "not ready" until its weights verify (ADR-0009).
   const modelsDirectoryPath = resolveModelsDirectoryPath(config.configFilePath);
-  const provisioningOrchestrator = new ProvisioningOrchestrator({
-    gateways: createNodeProvisioningGateways(),
-    modelsDirectoryPath,
+  const provisioningGateways = createNodeProvisioningGateways();
+
+  // The installed-pin store (issue 11): the persisted record of which model version
+  // is currently pinned per Runtime, and the "effective manifest" the orchestrator
+  // verifies against. A fresh install pins the baseline; an explicit, verified
+  // update advances the pin. It sits in the managed models directory beside the
+  // weights it describes.
+  const installedPinStore = new InstalledPinStore({
+    fileSystem: provisioningGateways.fileSystem,
+    recordPath: path.join(modelsDirectoryPath, "installed-pin.json"),
+    baselineManifest: PROVISIONING_MANIFEST,
+    catalog: MODEL_UPDATE_CATALOG,
   });
-  const provisioningController = new ProvisioningController(provisioningOrchestrator, PROVISIONING_MANIFEST);
+
+  const provisioningOrchestrator = new ProvisioningOrchestrator({
+    gateways: provisioningGateways,
+    modelsDirectoryPath,
+    // Verify and report readiness against the currently-pinned version, which
+    // tracks any applied update live.
+    manifest: () => installedPinStore.effectiveManifest(),
+  });
+  const provisioningController = new ProvisioningController(
+    provisioningOrchestrator,
+    () => installedPinStore.effectiveManifest(),
+    { pinStore: installedPinStore, catalog: MODEL_UPDATE_CATALOG },
+  );
 
   // The local Speech Runtime (Kokoro). Its readiness follows Provisioning; the
   // real onnxruntime-node synthesis is a follow-up, so `/tts` local still answers
@@ -162,14 +186,29 @@ function main(): void {
     isLocalReasoningReady,
   });
   const provisioningHandlers = createProvisioningHttpHandlers(provisioningController, PROVISIONING_MANIFEST);
-  const handlers: EndpointContractHandlers = { ...routeHandlers, handleTranscribe, reportStatus, ...provisioningHandlers };
+  const modelUpdateHandlers = createModelUpdateHttpHandlers({
+    controller: provisioningController,
+    pinStore: installedPinStore,
+    catalog: MODEL_UPDATE_CATALOG,
+    baselineManifest: PROVISIONING_MANIFEST,
+    isRuntimeProvisioned: (runtimeId) => provisioningOrchestrator.isRuntimeProvisioned(runtimeId),
+  });
+  const handlers: EndpointContractHandlers = {
+    ...routeHandlers,
+    handleTranscribe,
+    reportStatus,
+    ...provisioningHandlers,
+    ...modelUpdateHandlers,
+  };
   const server = createSidecarServer(handlers);
 
-  // Learn which weights are already on disk so readiness is correct from boot,
-  // then start the child Runtimes the current config needs.
-  void provisioningController.refreshReadiness().then(() =>
-    reconcileChildRuntimes(routingConfigStore.current(), childRuntimeSupervisor),
-  );
+  // Load the persisted pin first (so the effective manifest is correct), then learn
+  // which weights are already on disk so readiness is correct from boot, then start
+  // the child Runtimes the current config needs.
+  void installedPinStore
+    .load()
+    .then(() => provisioningController.refreshReadiness())
+    .then(() => reconcileChildRuntimes(routingConfigStore.current(), childRuntimeSupervisor));
 
   server.listen(config.port, "127.0.0.1", () => {
     console.log(`[sidecar] Listening on http://127.0.0.1:${config.port}`);

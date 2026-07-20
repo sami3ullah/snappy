@@ -59,6 +59,19 @@ export interface FileSystemGateway {
   rename(fromPath: string, toPath: string): Promise<void>;
   /** Streams a finished file's bytes for checksum verification without buffering it all. */
   readForHashing(path: string): AsyncIterable<Uint8Array>;
+  /**
+   * Reads a small text file whole (UTF-8), or returns undefined if it doesn't
+   * exist. Used to load the persisted installed-pin record (which model version is
+   * currently pinned) - small JSON, not a multi-gigabyte weight, so reading it
+   * whole is fine.
+   */
+  readTextFile(path: string): Promise<string | undefined>;
+  /**
+   * Writes a small text file atomically (write-to-temp then rename), so a crash
+   * mid-write never leaves a truncated pin record. Used to advance the pin only
+   * after an update verifies (ADR-0009).
+   */
+  writeTextFileAtomically(path: string, contents: string): Promise<void>;
 }
 
 /** Reports free disk space so the preflight can refuse before starting. */

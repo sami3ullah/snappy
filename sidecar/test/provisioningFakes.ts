@@ -80,6 +80,15 @@ export class FakeFileSystem implements FileSystemGateway {
     yield bytes.subarray(0, midpoint);
     yield bytes.subarray(midpoint);
   }
+
+  async readTextFile(path: string): Promise<string | undefined> {
+    const bytes = this.files.get(path);
+    return bytes === undefined ? undefined : new TextDecoder().decode(bytes);
+  }
+
+  async writeTextFileAtomically(path: string, contents: string): Promise<void> {
+    this.files.set(path, new TextEncoder().encode(contents));
+  }
 }
 
 /**

@@ -29,6 +29,16 @@ export interface EndpointContractHandlers {
   reportProvisioningStatus(): Promise<Response>;
   /** `POST /provision-cancel` - requests cancellation of the in-flight run. */
   cancelProvisioning(): Promise<Response>;
+  /**
+   * `GET /model-updates` - which pinned models have a newer version available. A
+   * pure comparison; never fetches anything (issue 11).
+   */
+  reportModelUpdates(): Promise<Response>;
+  /**
+   * `POST /model-update-apply` - explicit, user-opted-in update of one Runtime,
+   * downloaded through the Provisioning path. Body: `{ "runtimeId": "..." }`.
+   */
+  applyModelUpdate(requestBody: string): Promise<Response>;
 }
 
 /**
@@ -58,16 +68,18 @@ async function handleRequest(
 ): Promise<void> {
   const requestPath = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
 
-  // Read-only GETs the Shell polls for readiness / Provisioning progress.
-  if (requestPath === "/status" || requestPath === "/provision-status") {
+  // Read-only GETs the Shell polls for readiness / Provisioning progress / updates.
+  if (
+    requestPath === "/status" ||
+    requestPath === "/provision-status" ||
+    requestPath === "/model-updates"
+  ) {
     if (request.method !== "GET") {
       response.writeHead(405, { "content-type": "text/plain" });
       response.end("Method not allowed");
       return;
     }
-    const webResponse = requestPath === "/status"
-      ? await handlers.reportStatus()
-      : await handlers.reportProvisioningStatus();
+    const webResponse = await reportGetRoute(handlers, requestPath);
     await writeWebResponse(webResponse, response);
     return;
   }
@@ -87,6 +99,12 @@ async function handleRequest(
 
   if (requestPath === "/provision-cancel") {
     await writeWebResponse(await handlers.cancelProvisioning(), response);
+    return;
+  }
+
+  if (requestPath === "/model-update-apply") {
+    const requestBody = await readRequestBody(request);
+    await writeWebResponse(await handlers.applyModelUpdate(requestBody), response);
     return;
   }
 
@@ -116,6 +134,17 @@ async function handleRequest(
 
   response.writeHead(404, { "content-type": "text/plain" });
   response.end("Not found");
+}
+
+/** Dispatches the read-only GET routes the Shell polls to their handlers. */
+function reportGetRoute(handlers: EndpointContractHandlers, requestPath: string): Promise<Response> {
+  if (requestPath === "/status") {
+    return handlers.reportStatus();
+  }
+  if (requestPath === "/model-updates") {
+    return handlers.reportModelUpdates();
+  }
+  return handlers.reportProvisioningStatus();
 }
 
 /** Buffers the full request body as a UTF-8 string. */

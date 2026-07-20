@@ -4,12 +4,17 @@ import {
   type ProvisionableRuntime,
   type ProvisionableRuntimeId,
 } from "./manifest.js";
-import type {
-  ProvisioningOrchestrator,
-  ProvisioningProgress,
-  RuntimeResult,
+import {
+  resolveManifestProvider,
+  type ManifestProvider,
+  type ProvisioningOrchestrator,
+  type ProvisioningProgress,
+  type RuntimeResult,
 } from "./orchestrator.js";
 import type { PreflightResult } from "./preflight.js";
+import type { InstalledPinStore } from "./pinStore.js";
+import { buildUpdateManifest } from "./modelUpdates.js";
+import { findLatestCatalogUpdate, MODEL_UPDATE_CATALOG, type CatalogModelUpdate } from "./updateCatalog.js";
 
 /**
  * Drives one Provisioning run in the background and exposes its live state, so the
@@ -34,9 +39,20 @@ export interface ProvisioningStatus {
   preflightFailure?: PreflightResult["failure"];
 }
 
+/**
+ * Optional wiring for the explicit model-update flow (issue 11). When present, the
+ * controller can advance the pin after a verified update download. Absent (e.g. in
+ * baseline-provisioning tests), `startUpdate` is simply a no-op.
+ */
+export interface ProvisioningUpdateOptions {
+  pinStore: InstalledPinStore;
+  catalog: readonly CatalogModelUpdate[];
+}
+
 export class ProvisioningController {
   private readonly orchestrator: ProvisioningOrchestrator;
-  private readonly manifest: readonly ProvisionableRuntime[];
+  private readonly getManifest: () => readonly ProvisionableRuntime[];
+  private readonly updateOptions: ProvisioningUpdateOptions | undefined;
 
   private phase: ProvisioningPhase = "idle";
   private totalBytes = 0;
@@ -51,9 +67,14 @@ export class ProvisioningController {
   /** Cached "weights verified" state per Runtime, powering `/status` readiness. */
   private readonly readyRuntimeIds = new Set<ProvisionableRuntimeId>();
 
-  constructor(orchestrator: ProvisioningOrchestrator, manifest: readonly ProvisionableRuntime[]) {
+  constructor(
+    orchestrator: ProvisioningOrchestrator,
+    manifest: ManifestProvider,
+    updateOptions?: ProvisioningUpdateOptions,
+  ) {
     this.orchestrator = orchestrator;
-    this.manifest = manifest;
+    this.getManifest = resolveManifestProvider(manifest);
+    this.updateOptions = updateOptions;
   }
 
   /** Whether a Runtime's weights are currently verified (cached; call `refreshReadiness`). */
@@ -63,7 +84,7 @@ export class ProvisioningController {
 
   /** Re-checks every Runtime's on-disk weights and updates the cached readiness. */
   async refreshReadiness(): Promise<void> {
-    for (const runtime of this.manifest) {
+    for (const runtime of this.getManifest()) {
       const provisioned = await this.orchestrator.isRuntimeProvisioned(runtime.id);
       if (provisioned) {
         this.readyRuntimeIds.add(runtime.id);
@@ -83,7 +104,7 @@ export class ProvisioningController {
       return this.status();
     }
 
-    const selectedRuntimes = resolveRuntimes(selectedRuntimeIds, this.manifest);
+    const selectedRuntimes = resolveRuntimes(selectedRuntimeIds, this.getManifest());
 
     this.phase = "running";
     this.cancelRequested = false;
@@ -93,6 +114,47 @@ export class ProvisioningController {
     this.totalBytes = totalDownloadBytes(selectedRuntimes);
 
     this.currentRun = this.run(selectedRuntimes.map((runtime) => runtime.id));
+    return this.status();
+  }
+
+  /**
+   * Starts applying an explicit, user-opted-in model update for one Runtime (issue
+   * 11). This is the *only* path that downloads a newer version, and it only runs
+   * when the user asks - never automatically. The newer pinned artifacts are
+   * fetched through the exact same Provisioning path as a fresh install (resumable,
+   * checksum-verified, into the managed models directory), and the pin advances
+   * **only after** every artifact verifies. A failed or cancelled update leaves the
+   * pin - and the on-disk known-good weights - untouched.
+   *
+   * A no-op that returns the current status if a run is already in flight, no
+   * update wiring is configured, or the catalog has no update for the Runtime.
+   */
+  startUpdate(runtimeId: ProvisionableRuntimeId): ProvisioningStatus {
+    if (this.phase === "running") {
+      return this.status();
+    }
+    if (this.updateOptions === undefined) {
+      return this.status();
+    }
+
+    const catalogUpdate = findLatestCatalogUpdate(runtimeId, this.updateOptions.catalog);
+    const updateManifest = buildUpdateManifest(
+      runtimeId,
+      this.updateOptions.catalog,
+      this.getManifest(),
+    );
+    if (catalogUpdate === undefined || updateManifest === undefined) {
+      return this.status();
+    }
+
+    this.phase = "running";
+    this.cancelRequested = false;
+    this.preflightFailure = undefined;
+    this.lastRuntimeResults = [];
+    this.downloadedBytesByArtifact = new Map();
+    this.totalBytes = totalDownloadBytes(updateManifest);
+
+    this.currentRun = this.runUpdate(runtimeId, catalogUpdate.version, updateManifest);
     return this.status();
   }
 
@@ -148,6 +210,51 @@ export class ProvisioningController {
       this.phase = this.cancelRequested ? "cancelled" : "failed";
     } finally {
       // Refresh readiness so `/status` reflects whatever verified during the run.
+      await this.refreshReadiness();
+    }
+  }
+
+  /**
+   * Runs one model update: provisions the newer pinned artifacts via the same
+   * orchestrator path (passing the update manifest as an override), and advances
+   * the persisted pin only if the whole runtime verified. On failure/cancel the pin
+   * stays where it was, so the app keeps running the known-good version.
+   */
+  private async runUpdate(
+    runtimeId: ProvisionableRuntimeId,
+    version: string,
+    updateManifest: readonly ProvisionableRuntime[],
+  ): Promise<void> {
+    try {
+      const result = await this.orchestrator.provision(
+        [runtimeId],
+        {
+          onProgress: (progress: ProvisioningProgress) => {
+            this.downloadedBytesByArtifact.set(progress.artifactId, progress.downloadedBytes);
+          },
+          isCancelled: () => this.cancelRequested,
+        },
+        updateManifest,
+      );
+
+      this.lastRuntimeResults = result.runtimes;
+      this.preflightFailure = result.preflight.failure;
+
+      if (this.cancelRequested) {
+        this.phase = "cancelled";
+      } else if (result.ok) {
+        // Verified successfully - advance the pin (the one place it advances).
+        await this.updateOptions?.pinStore.recordApplied(runtimeId, version);
+        this.phase = "succeeded";
+      } else {
+        this.phase = "failed";
+      }
+    } catch (error) {
+      console.error("[provisioning] update failed:", error);
+      this.phase = this.cancelRequested ? "cancelled" : "failed";
+    } finally {
+      // Readiness is recomputed against the effective manifest, which now reflects
+      // the advanced pin only if recordApplied ran.
       await this.refreshReadiness();
     }
   }

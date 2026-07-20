@@ -28,6 +28,15 @@ struct SnappyCapabilitySettingsView: View {
     /// budget, plus the warning to show. Applying is the user's call (ADR-0006).
     @State private var pendingMemoryWarning: PendingMemoryWarning?
 
+    /// Model updates the Sidecar reports as available for installed local models
+    /// (issue 11). Surfacing them is read-only - nothing downloads until the user
+    /// taps "Update", which is the explicit opt-in.
+    @State private var availableModelUpdates: [SnappyModelUpdate] = []
+
+    /// The Runtime whose update is currently downloading, so its button shows
+    /// progress and the others stay disabled while one update runs.
+    @State private var applyingUpdateRuntimeId: String?
+
     private struct PendingMemoryWarning: Identifiable {
         let id = UUID()
         let capability: SnappyCapability
@@ -35,13 +44,22 @@ struct SnappyCapabilitySettingsView: View {
         let message: String
     }
 
+    /// The two model-update routes live behind their own client, pointed at the same
+    /// local Sidecar the rest of the app talks to.
+    private var modelUpdatesClient: SnappyModelUpdatesClient {
+        SnappyModelUpdatesClient(endpointBaseURL: SnappyEndpointConfiguration.baseURL)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             capabilitiesSection
             Divider().background(DS.Colors.borderSubtle)
+            modelUpdatesSection
+            Divider().background(DS.Colors.borderSubtle)
             cloudKeysSection
         }
         .task { await companionManager.refreshSidecarStatus() }
+        .task { await refreshAvailableModelUpdates() }
         .alert(item: $pendingMemoryWarning) { warning in
             Alert(
                 title: Text("Memory-heavy selection"),
@@ -293,6 +311,109 @@ struct SnappyCapabilitySettingsView: View {
             // saved key can be cleared here.
             SnappyCloudKeyEntryView(companionManager: companionManager, showsRemoveButton: true)
         }
+    }
+
+    // MARK: - Model updates
+
+    /// Lists any available model updates with an explicit "Update" button each, or a
+    /// quiet "up to date" note. Model versions are pinned and never updated silently
+    /// (ADR-0009); this is the only place the user opts into a newer version.
+    private var modelUpdatesSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            sectionHeader("MODEL UPDATES")
+            if availableModelUpdates.isEmpty {
+                Text("Your models are pinned and up to date. Updates are always optional and never download on their own.")
+                    .font(.system(size: 10))
+                    .foregroundColor(DS.Colors.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(availableModelUpdates) { update in
+                    modelUpdateRow(for: update)
+                }
+            }
+        }
+    }
+
+    private func modelUpdateRow(for update: SnappyModelUpdate) -> some View {
+        let isApplyingThisUpdate = applyingUpdateRuntimeId == update.runtimeId
+        let isAnyUpdateApplying = applyingUpdateRuntimeId != nil
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(update.displayName)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(DS.Colors.textSecondary)
+                    Text("\(update.installedVersion) → \(update.availableVersion) · \(formattedDownloadSize(update.totalBytes))")
+                        .font(.system(size: 10))
+                        .foregroundColor(DS.Colors.textTertiary)
+                }
+                Spacer()
+                Button(action: { applyUpdate(update) }) {
+                    Text(isApplyingThisUpdate ? "Updating…" : "Update")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(DS.Colors.textPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(Color.white.opacity(0.1))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(isAnyUpdateApplying)
+                .pointerCursor()
+            }
+            if let releaseNotes = update.releaseNotes {
+                Text(releaseNotes)
+                    .font(.system(size: 10))
+                    .foregroundColor(DS.Colors.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    /// Fetches the currently-available updates. Read-only - it never downloads.
+    private func refreshAvailableModelUpdates() async {
+        guard SnappyEndpointConfiguration.isConfiguredForLocalSidecar else { return }
+        availableModelUpdates = (try? await modelUpdatesClient.fetchAvailableUpdates()) ?? []
+    }
+
+    /// The explicit opt-in: starts the update download through Provisioning, waits
+    /// for it to finish, then refreshes the list (the applied update drops off it).
+    private func applyUpdate(_ update: SnappyModelUpdate) {
+        guard applyingUpdateRuntimeId == nil else { return }
+        applyingUpdateRuntimeId = update.runtimeId
+        Task {
+            defer { applyingUpdateRuntimeId = nil }
+            do {
+                _ = try await modelUpdatesClient.applyUpdate(runtimeId: update.runtimeId)
+                try await waitForUpdateDownloadToSettle()
+            } catch {
+                // A failed apply leaves the pin on the known-good version; the update
+                // simply stays on offer for a retry after we refresh below.
+            }
+            await refreshAvailableModelUpdates()
+            await companionManager.refreshSidecarStatus()
+        }
+    }
+
+    /// Polls the shared Provisioning status until the update run leaves "running",
+    /// since an update rides the same background download as a fresh install.
+    private func waitForUpdateDownloadToSettle() async throws {
+        let provisioningClient = SnappyProvisioningClient(endpointBaseURL: SnappyEndpointConfiguration.baseURL)
+        while true {
+            let status = try await provisioningClient.fetchProvisioningStatus()
+            if status.phase != .running {
+                return
+            }
+            try await Task.sleep(nanoseconds: 500_000_000)
+        }
+    }
+
+    /// A compact human-readable download size for the update row.
+    private func formattedDownloadSize(_ totalBytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
     }
 
     // MARK: - Actions

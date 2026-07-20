@@ -80,8 +80,11 @@ export async function downloadArtifact(options: DownloadArtifactOptions): Promis
       });
       return;
     }
-    // A wrong file at the destination is discarded so we can re-fetch cleanly.
-    await fileSystem.remove(destinationPath);
+    // A file that doesn't match the pinned checksum is left in place, not deleted:
+    // the new bytes are staged in `.part` and only rename over it once they verify.
+    // This matters for an in-place model update (issue 11) - if the update fails to
+    // verify, the currently-installed known-good file must survive, never be
+    // destroyed before its replacement is proven good (ADR-0009).
   }
 
   const partialPath = `${destinationPath}.part`;

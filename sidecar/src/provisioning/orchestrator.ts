@@ -68,23 +68,43 @@ export interface ProvisioningRunContext {
   isCancelled?: () => boolean;
 }
 
+/**
+ * The manifest the orchestrator provisions against. It can be a fixed array or a
+ * getter - the getter form lets the manifest track the *effective pinned* version
+ * live (issue 11): once a model update advances the pin, the getter returns the
+ * newer version's artifacts, so verification and readiness immediately check
+ * against the version now in use.
+ */
+export type ManifestProvider =
+  | readonly ProvisionableRuntime[]
+  | (() => readonly ProvisionableRuntime[]);
+
+export function resolveManifestProvider(
+  provider: ManifestProvider | undefined,
+): () => readonly ProvisionableRuntime[] {
+  if (provider === undefined) {
+    return () => PROVISIONING_MANIFEST;
+  }
+  return typeof provider === "function" ? provider : () => provider;
+}
+
 export interface ProvisioningOrchestratorOptions {
   gateways: ProvisioningGateways;
   /** The one Snappy-managed models directory all downloads land under. */
   modelsDirectoryPath: string;
-  /** Overrideable for tests; defaults to the pinned v1 manifest. */
-  manifest?: readonly ProvisionableRuntime[];
+  /** Overrideable for tests; defaults to the pinned v1 manifest. Array or live getter. */
+  manifest?: ManifestProvider;
 }
 
 export class ProvisioningOrchestrator {
   private readonly gateways: ProvisioningGateways;
   private readonly modelsDirectoryPath: string;
-  private readonly manifest: readonly ProvisionableRuntime[];
+  private readonly getManifest: () => readonly ProvisionableRuntime[];
 
   constructor(options: ProvisioningOrchestratorOptions) {
     this.gateways = options.gateways;
     this.modelsDirectoryPath = options.modelsDirectoryPath;
-    this.manifest = options.manifest ?? PROVISIONING_MANIFEST;
+    this.getManifest = resolveManifestProvider(options.manifest);
   }
 
   /**
@@ -96,8 +116,13 @@ export class ProvisioningOrchestrator {
   async provision(
     selectedRuntimeIds: readonly ProvisionableRuntimeId[],
     runContext: ProvisioningRunContext = {},
+    manifestOverride?: readonly ProvisionableRuntime[],
   ): Promise<ProvisioningResult> {
-    const selectedRuntimes = resolveRuntimes(selectedRuntimeIds, this.manifest);
+    // A manifest override lets the update flow provision a *newer* pinned version
+    // than the currently-installed one through this same path (issue 11); without
+    // one we provision the currently-pinned (effective) manifest.
+    const manifest = manifestOverride ?? this.getManifest();
+    const selectedRuntimes = resolveRuntimes(selectedRuntimeIds, manifest);
 
     const preflight = await runPreflight({
       runtimes: selectedRuntimes,
@@ -134,7 +159,7 @@ export class ProvisioningOrchestrator {
    * a Provider consults to report ready / not-ready (ADR-0006, ADR-0009).
    */
   async isRuntimeProvisioned(runtimeId: ProvisionableRuntimeId): Promise<boolean> {
-    const runtime = findRuntime(runtimeId, this.manifest);
+    const runtime = findRuntime(runtimeId, this.getManifest());
     if (runtime === undefined) {
       return false;
     }

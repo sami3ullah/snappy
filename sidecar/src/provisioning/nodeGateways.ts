@@ -118,6 +118,23 @@ class NodeFileSystemGateway implements FileSystemGateway {
       yield chunk as Uint8Array;
     }
   }
+
+  async readTextFile(filePath: string): Promise<string | undefined> {
+    try {
+      return await fs.readFile(filePath, "utf-8");
+    } catch {
+      return undefined;
+    }
+  }
+
+  async writeTextFileAtomically(filePath: string, contents: string): Promise<void> {
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    // Write to a temp sibling then rename, so a crash mid-write can't leave a
+    // truncated pin record that would misreport the installed version.
+    const temporaryPath = `${filePath}.tmp`;
+    await fs.writeFile(temporaryPath, contents, "utf-8");
+    await fs.rename(temporaryPath, filePath);
+  }
 }
 
 class NodeDiskSpaceProbe implements DiskSpaceProbe {
