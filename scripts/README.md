@@ -31,14 +31,31 @@ The script checks GitHub for the latest release (e.g. `v1.5`, build 6) and autom
 ### What it does
 
 1. Fetches the latest release from GitHub to determine version + build
-2. Archives the app via `xcodebuild`
-3. Exports a signed `.app` with Developer ID
-4. Creates a DMG with the drag-to-Applications background
-5. Notarizes the DMG with Apple (Gatekeeper compliance)
-6. Signs the DMG with the Sparkle EdDSA key
-7. Generates `appcast.xml` for Sparkle auto-updates
-8. Creates a GitHub Release with the DMG attached
-9. Pushes the updated `appcast.xml` to the releases repo
+2. Builds the self-contained Sidecar payload (`sidecar/scripts/build-sidecar-payload.sh`)
+3. Archives the app via `xcodebuild`
+4. Exports a signed `.app` with Developer ID
+5. Injects the Sidecar payload into the `.app` and deep-re-signs it with the hardened runtime + entitlements (issue 10)
+6. Creates a DMG with the drag-to-Applications background
+7. Notarizes the DMG with Apple (Gatekeeper compliance)
+8. Signs the DMG with the Sparkle EdDSA key
+9. Generates `appcast.xml` for Sparkle auto-updates
+10. Creates a GitHub Release with the DMG attached
+11. Pushes the updated `appcast.xml` to the releases repo
+
+### Bundling the whisper.cpp binary and Node runtime
+
+The `.app` bundles the whisper.cpp Metal `whisper-server` binary. Point the payload build at a prebuilt copy before releasing:
+
+```bash
+export SNAPPY_WHISPER_SERVER_SRC=/absolute/path/to/whisper-server
+# optionally pin the Node runtime that gets bundled:
+export SIDECAR_NODE_BINARY=/absolute/path/to/node
+./scripts/release.sh
+```
+
+If `SNAPPY_WHISPER_SERVER_SRC` is unset, the payload ships without whisper-server and local Transcription reports "not ready" in that build. LM Studio and all model weights are **not** bundled - they are fetched during first-run Provisioning.
+
+Prerequisites for the payload build: **[bun](https://bun.sh)** (bundles the Sidecar) and **npm** (installs production dependencies).
 
 ### One-time setup (prerequisites)
 

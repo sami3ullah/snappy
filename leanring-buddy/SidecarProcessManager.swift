@@ -30,9 +30,15 @@ final class SidecarProcessManager {
     /// during development it lets a developer point at their own `node`.
     private static let nodeExecutablePathInfoPlistKey = "SnappySidecarNodePath"
 
-    /// Absolute path to the Sidecar's entry script (`index.js`). Overrides the
-    /// bundled copy; primarily for running against a checkout during development.
+    /// Absolute path to the Sidecar's entry script. Overrides the bundled copy;
+    /// primarily for running against a checkout during development (point it at
+    /// `sidecar/dist/index.js`).
     private static let scriptPathInfoPlistKey = "SnappySidecarScriptPath"
+
+    /// Absolute path to the bundled `whisper-server` binary (issue 10). Overrides
+    /// the copy staged into the app's Resources; primarily for pointing at a
+    /// locally-built whisper.cpp binary during development.
+    private static let whisperServerPathInfoPlistKey = "SnappyWhisperServerPath"
 
     /// Non-secret environment values still forwarded from the Shell's own
     /// environment as a development fallback. The cloud API keys are no longer
@@ -172,6 +178,16 @@ final class SidecarProcessManager {
             }
         }
 
+        // Tell the Sidecar where the bundled whisper.cpp `whisper-server` binary
+        // lives (issue 10) so the local Transcription Runtime can spawn it. Absent
+        // (e.g. a dev build without the binary staged), the Sidecar leaves whisper
+        // "not ready" rather than trying to spawn a missing binary.
+        if let whisperServerPath = resolveBundledWhisperServerPath() {
+            environment["SNAPPY_WHISPER_SERVER_PATH"] = whisperServerPath
+        } else {
+            environment.removeValue(forKey: "SNAPPY_WHISPER_SERVER_PATH")
+        }
+
         // Non-secret dev fallbacks (e.g. the ElevenLabs voice id) pass through.
         for fallbackEnvironmentName in Self.forwardedEnvironmentFallbackNames {
             if let value = ProcessInfo.processInfo.environment[fallbackEnvironmentName] {
@@ -228,16 +244,45 @@ final class SidecarProcessManager {
     }
 
     /// Locates the Sidecar entry script: an Info.plist override first
-    /// (development), then the bundled compiled copy in the app's Resources.
+    /// (development), then the bundled single-file build in the app's Resources.
+    ///
+    /// The packaged Sidecar is a single `snappy-sidecar.mjs` (the whole `src/`
+    /// bundled by `build-sidecar-payload.sh`), run by the bundled `node` with its
+    /// native addons alongside in `Sidecar/node_modules`. The older per-file
+    /// `index.js` is still accepted as a fallback for a hand-staged dev build.
     private func resolveSidecarScriptURL() -> URL? {
         if let overridePath = AppBundleConfiguration.stringValue(forKey: Self.scriptPathInfoPlistKey),
            FileManager.default.fileExists(atPath: overridePath) {
             return URL(fileURLWithPath: overridePath)
         }
 
+        if let bundledBundleURL = Bundle.main.url(forResource: "snappy-sidecar", withExtension: "mjs", subdirectory: "Sidecar"),
+           FileManager.default.fileExists(atPath: bundledBundleURL.path) {
+            return bundledBundleURL
+        }
+
         if let bundledScriptURL = Bundle.main.url(forResource: "index", withExtension: "js", subdirectory: "Sidecar"),
            FileManager.default.fileExists(atPath: bundledScriptURL.path) {
             return bundledScriptURL
+        }
+
+        return nil
+    }
+
+    /// Locates the bundled `whisper-server` binary (issue 10): an Info.plist
+    /// override first (pointing at a locally-built binary during development), then
+    /// the copy staged into the app's Resources by the packaging build. Returns the
+    /// path only when it is an executable file, so a missing binary leaves whisper
+    /// "not ready" instead of handing the Sidecar a dead path.
+    private func resolveBundledWhisperServerPath() -> String? {
+        if let overridePath = AppBundleConfiguration.stringValue(forKey: Self.whisperServerPathInfoPlistKey),
+           FileManager.default.isExecutableFile(atPath: overridePath) {
+            return overridePath
+        }
+
+        if let bundledWhisperServerURL = Bundle.main.url(forResource: "whisper-server", withExtension: nil, subdirectory: "Sidecar"),
+           FileManager.default.isExecutableFile(atPath: bundledWhisperServerURL.path) {
+            return bundledWhisperServerURL.path
         }
 
         return nil

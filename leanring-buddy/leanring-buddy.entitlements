@@ -14,5 +14,17 @@
 	<array>
 		<string>com.apple.screencapturekit.picker</string>
 	</array>
+	<!-- Hardened-runtime exceptions for the bundled Sidecar (issue 10). The Sidecar
+	     runs on a bundled Node/V8, which JITs (allow-jit) into writable-executable
+	     memory (allow-unsigned-executable-memory), and loads native addons we did
+	     not sign as a library (sharp, and later onnxruntime-node) plus spawns the
+	     Provisioning-downloaded LM Studio - both requiring disable-library-validation.
+	     These apply to the app and are reused when the nested binaries are re-signed. -->
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
 </dict>
 </plist>
