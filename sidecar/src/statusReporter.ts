@@ -1,5 +1,4 @@
 import type { SidecarConfig } from "./config.js";
-import type { KokoroSpeechEngine } from "./runtimes/kokoroSpeechEngine.js";
 import type { Capability, ProviderId, SnappyRoutingConfig } from "./snappyConfig.js";
 
 /**
@@ -10,7 +9,8 @@ import type { Capability, ProviderId, SnappyRoutingConfig } from "./snappyConfig
  * Readiness is reported for the Provider each Capability is *currently routed to*,
  * because that is what the user's setup actually depends on:
  *   - cloud   -> ready when its API key is present (credentials-gating).
- *   - local Speech -> ready when the Kokoro Runtime's weights are loaded.
+ *   - local Speech -> ready when the Kokoro Runtime's weights are provisioned and
+ *     verified (ADR-0009: not ready until weights verify).
  *   - local Reasoning / Transcription -> not ready (no local Runtime wired yet).
  */
 
@@ -33,16 +33,17 @@ export type StatusReport = Record<Capability, CapabilityStatus>;
 export function createStatusReporter(options: {
   getRoutingConfig: () => SnappyRoutingConfig;
   config: SidecarConfig;
-  kokoroSpeechEngine: KokoroSpeechEngine;
+  /** Whether the local Speech (Kokoro) weights are provisioned and verified. */
+  isLocalSpeechReady: () => boolean;
 }): () => Promise<Response> {
-  const { getRoutingConfig, config, kokoroSpeechEngine } = options;
+  const { getRoutingConfig, config, isLocalSpeechReady } = options;
 
   return () => {
     const routingConfig = getRoutingConfig();
     const report: StatusReport = {
       reasoning: reasoningStatus(routingConfig.reasoning.provider, config),
       transcription: transcriptionStatus(routingConfig.transcription.provider, config),
-      speech: speechStatus(routingConfig.speech.provider, config, kokoroSpeechEngine),
+      speech: speechStatus(routingConfig.speech.provider, config, isLocalSpeechReady),
     };
     return Promise.resolve(
       new Response(JSON.stringify(report), {
@@ -70,13 +71,14 @@ function transcriptionStatus(provider: ProviderId, config: SidecarConfig): Capab
 function speechStatus(
   provider: ProviderId,
   config: SidecarConfig,
-  kokoroSpeechEngine: KokoroSpeechEngine,
+  isLocalSpeechReady: () => boolean,
 ): CapabilityStatus {
   if (provider === "cloud") {
     return cloudStatus(provider, config.elevenLabsApiKey !== undefined, "ElevenLabs");
   }
-  // Local Speech is the one local Provider wired in this slice (Kokoro).
-  if (kokoroSpeechEngine.isReady()) {
+  // Local Speech (Kokoro): ready once Provisioning has downloaded and verified its
+  // weights (ADR-0009: not ready until weights verify).
+  if (isLocalSpeechReady()) {
     return { provider, ready: true };
   }
   return { provider, ready: false, detail: "Kokoro voice model is not installed yet" };

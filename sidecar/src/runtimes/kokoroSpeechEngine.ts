@@ -92,8 +92,19 @@ export function isKnownKokoroVoice(voice: string): boolean {
  * local `/tts` answers "not ready" rather than pretending to synthesize.
  */
 export function createDeferredKokoroSpeechEngine(): KokoroSpeechEngine {
+  return createKokoroSpeechEngine(() => false);
+}
+
+/**
+ * A Kokoro engine whose readiness is driven by whether its weights are provisioned
+ * and verified (ADR-0009), so `/tts` and `/status` agree on one signal. The actual
+ * onnxruntime-node synthesis is still a follow-up: `synthesize` rejects with
+ * `SpeechEngineNotReadyError` until that engine is wired, so a request never
+ * pretends to produce audio. `isReady` flips to true only once the weights verify.
+ */
+export function createKokoroSpeechEngine(isReady: () => boolean): KokoroSpeechEngine {
   return {
-    isReady: () => false,
+    isReady,
     synthesize: () => Promise.reject(new SpeechEngineNotReadyError()),
   };
 }

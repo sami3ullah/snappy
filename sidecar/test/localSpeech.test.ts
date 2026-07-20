@@ -76,9 +76,17 @@ async function boot(options: {
   const reportStatus = createStatusReporter({
     getRoutingConfig: () => options.routingConfig,
     config,
-    kokoroSpeechEngine: options.engine,
+    // Mirror the engine's readiness so the status tests still exercise both states.
+    isLocalSpeechReady: () => options.engine.isReady(),
   });
-  const handlers: EndpointContractHandlers = { ...routeHandlers, reportStatus };
+  const handlers: EndpointContractHandlers = {
+    ...routeHandlers,
+    reportStatus,
+    // These tests don't drive Provisioning; stub the surface to satisfy the server.
+    startProvisioning: () => Promise.resolve(new Response("{}", { status: 202 })),
+    reportProvisioningStatus: () => Promise.resolve(new Response("{}", { status: 200 })),
+    cancelProvisioning: () => Promise.resolve(new Response("{}", { status: 200 })),
+  };
   const server = createSidecarServer(handlers);
   serversToClose.push(server);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));

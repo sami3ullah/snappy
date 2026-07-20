@@ -19,7 +19,7 @@ import path from "node:path";
 import { readConfigFromEnvironment } from "./config.js";
 import { createCloudProviders } from "./providers/cloudProviders.js";
 import { createLocalSpeechProvider } from "./providers/localSpeechProvider.js";
-import { createDeferredKokoroSpeechEngine } from "./runtimes/kokoroSpeechEngine.js";
+import { createKokoroSpeechEngine } from "./runtimes/kokoroSpeechEngine.js";
 import {
   createRoutingHandlers,
   RoutingConfigStore,
@@ -27,12 +27,28 @@ import {
 } from "./capabilityRouter.js";
 import { loadRoutingConfig, type LocalRuntimeId } from "./snappyConfig.js";
 import { createStatusReporter } from "./statusReporter.js";
+import { ProvisioningController } from "./provisioning/controller.js";
+import { ProvisioningOrchestrator } from "./provisioning/orchestrator.js";
+import { PROVISIONING_MANIFEST } from "./provisioning/manifest.js";
+import { createNodeProvisioningGateways } from "./provisioning/nodeGateways.js";
+import { createProvisioningHttpHandlers } from "./provisioning/httpHandlers.js";
 import { startParentDeathWatchdog } from "./parentWatchdog.js";
 import { createSidecarServer, type EndpointContractHandlers } from "./server.js";
 
 /** Reads a config file synchronously as UTF-8 text, for the routing config loader. */
 function readFileText(filePath: string): string {
   return fs.readFileSync(filePath, "utf-8");
+}
+
+/**
+ * The one Snappy-managed models directory (ADR-0009). It sits next to the routing
+ * config file (both under Application Support/Snappy), so reclaiming disk or
+ * uninstalling is a single obvious action. Falls back to a directory beside this
+ * process when no config path is set (standalone dev runs).
+ */
+function resolveModelsDirectoryPath(configFilePath: string | undefined): string {
+  const snappyDirectory = configFilePath !== undefined ? path.dirname(configFilePath) : process.cwd();
+  return path.join(snappyDirectory, "models");
 }
 
 function main(): void {
@@ -43,9 +59,20 @@ function main(): void {
   const initialRoutingConfig = loadRoutingConfig(config.configFilePath, readFileText);
   const routingConfigStore = new RoutingConfigStore(initialRoutingConfig, config.configFilePath, readFileText);
 
-  // The local Speech Runtime (Kokoro). This slice ships the deferred (not-ready)
-  // engine; Provisioning (issue 06) swaps in the real onnxruntime-node engine.
-  const kokoroSpeechEngine = createDeferredKokoroSpeechEngine();
+  // Provisioning (issue 06): downloads and verifies the pinned model weights into
+  // one managed directory, and caches per-Runtime readiness so a Provider reports
+  // "not ready" until its weights verify (ADR-0009).
+  const modelsDirectoryPath = resolveModelsDirectoryPath(config.configFilePath);
+  const provisioningOrchestrator = new ProvisioningOrchestrator({
+    gateways: createNodeProvisioningGateways(),
+    modelsDirectoryPath,
+  });
+  const provisioningController = new ProvisioningController(provisioningOrchestrator, PROVISIONING_MANIFEST);
+
+  // The local Speech Runtime (Kokoro). Its readiness follows Provisioning; the
+  // real onnxruntime-node synthesis is a follow-up, so `/tts` local still answers
+  // "not ready" until that engine is wired (see kokoroSpeechEngine.ts).
+  const kokoroSpeechEngine = createKokoroSpeechEngine(() => provisioningController.isRuntimeReady("kokoro"));
 
   // Cloud Providers plus the one local Provider wired so far (Speech / Kokoro).
   // Later slices register local Reasoning and Transcription under the `local` key.
@@ -66,10 +93,14 @@ function main(): void {
   const reportStatus = createStatusReporter({
     getRoutingConfig: () => routingConfigStore.current(),
     config,
-    kokoroSpeechEngine,
+    isLocalSpeechReady: () => provisioningController.isRuntimeReady("kokoro"),
   });
-  const handlers: EndpointContractHandlers = { ...routeHandlers, reportStatus };
+  const provisioningHandlers = createProvisioningHttpHandlers(provisioningController, PROVISIONING_MANIFEST);
+  const handlers: EndpointContractHandlers = { ...routeHandlers, reportStatus, ...provisioningHandlers };
   const server = createSidecarServer(handlers);
+
+  // Learn which weights are already on disk so readiness is correct from boot.
+  void provisioningController.refreshReadiness();
 
   server.listen(config.port, "127.0.0.1", () => {
     console.log(`[sidecar] Listening on http://127.0.0.1:${config.port}`);

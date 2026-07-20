@@ -17,6 +17,12 @@ export interface EndpointContractHandlers {
   handleTranscribeToken(): Promise<Response>;
   /** `GET /status` - per-Capability ready/not-ready state for the Shell's UI. */
   reportStatus(): Promise<Response>;
+  /** `POST /provision` - starts (or reports) a background Provisioning run. */
+  startProvisioning(requestBody: string): Promise<Response>;
+  /** `GET /provision-status` - live Provisioning progress + per-Runtime state. */
+  reportProvisioningStatus(): Promise<Response>;
+  /** `POST /provision-cancel` - requests cancellation of the in-flight run. */
+  cancelProvisioning(): Promise<Response>;
 }
 
 /**
@@ -46,21 +52,35 @@ async function handleRequest(
 ): Promise<void> {
   const requestPath = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
 
-  // `/status` is a read-only GET the Shell polls for per-Capability readiness.
-  if (requestPath === "/status") {
+  // Read-only GETs the Shell polls for readiness / Provisioning progress.
+  if (requestPath === "/status" || requestPath === "/provision-status") {
     if (request.method !== "GET") {
       response.writeHead(405, { "content-type": "text/plain" });
       response.end("Method not allowed");
       return;
     }
-    await writeWebResponse(await handlers.reportStatus(), response);
+    const webResponse = requestPath === "/status"
+      ? await handlers.reportStatus()
+      : await handlers.reportProvisioningStatus();
+    await writeWebResponse(webResponse, response);
     return;
   }
 
-  // The three Endpoint Contract routes are POST, matching clicky's Worker.
+  // The remaining routes are POST, matching clicky's Worker.
   if (request.method !== "POST") {
     response.writeHead(405, { "content-type": "text/plain" });
     response.end("Method not allowed");
+    return;
+  }
+
+  if (requestPath === "/provision") {
+    const requestBody = await readRequestBody(request);
+    await writeWebResponse(await handlers.startProvisioning(requestBody), response);
+    return;
+  }
+
+  if (requestPath === "/provision-cancel") {
+    await writeWebResponse(await handlers.cancelProvisioning(), response);
     return;
   }
 

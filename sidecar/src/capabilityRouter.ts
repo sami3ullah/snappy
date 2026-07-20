@@ -78,11 +78,14 @@ export class RoutingConfigStore {
 }
 
 /**
- * The three route handlers the router produces. `/status` is composed in
- * separately (it reports readiness, not routing), so the full
- * `EndpointContractHandlers` is assembled by the entry point.
+ * The three routing handlers the router produces. Readiness (`/status`) and
+ * Provisioning handlers are composed in separately by the entry point, since they
+ * report state rather than route Capability requests.
  */
-export type RouteHandlers = Omit<EndpointContractHandlers, "reportStatus">;
+export type RouteHandlers = Pick<
+  EndpointContractHandlers,
+  "handleChat" | "handleTextToSpeech" | "handleTranscribeToken"
+>;
 
 /**
  * Builds the route handlers the HTTP server serves, dispatching each route to the
