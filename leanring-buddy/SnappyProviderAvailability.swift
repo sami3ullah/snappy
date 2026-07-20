@@ -35,15 +35,15 @@ enum SnappyProviderAvailability {
 
     /// Whether a local Provider is implemented for a Capability yet. Each local
     /// slice flips its Capability to `true` here; issue 05 wires local Speech
-    /// (Kokoro). Reasoning and Transcription remain later slices. Keeping this as
-    /// one obvious switch makes "wire the local Provider" a localized change.
+    /// (Kokoro) and issue 08 wires local Reasoning (Qwen via LM Studio). Keeping
+    /// this as one obvious switch makes "wire the local Provider" a localized change.
     ///
     /// Being implemented means the Provider is selectable; whether its Runtime is
     /// *ready* (weights installed) is a separate, dynamic signal reported via
     /// `GET /status` (see `SnappySidecarStatus`).
     static func isLocalProviderImplemented(for capability: SnappyCapability) -> Bool {
         switch capability {
-        case .reasoning: return false
+        case .reasoning: return true
         case .transcription: return false
         case .speech: return true
         }

@@ -143,11 +143,12 @@ struct leanring_buddyTests {
         #expect(!SnappyProviderAvailability.isSelectable(.cloud, for: .speech, presentCredentials: withAnthropicKey))
     }
 
-    @Test func localSpeechIsSelectableButOtherLocalProvidersAreNotYet() async throws {
-        // Issue 05 wires local Speech (Kokoro); Reasoning and Transcription remain
-        // cloud-only until their later slices.
+    @Test func localSpeechAndReasoningAreSelectableButTranscriptionIsNotYet() async throws {
+        // Issue 05 wires local Speech (Kokoro) and issue 08 wires local Reasoning
+        // (Qwen via LM Studio), both selectable with no keys. Local Transcription
+        // remains a later slice.
         #expect(SnappyProviderAvailability.isSelectable(.local, for: .speech, presentCredentials: []))
-        #expect(!SnappyProviderAvailability.isSelectable(.local, for: .reasoning, presentCredentials: []))
+        #expect(SnappyProviderAvailability.isSelectable(.local, for: .reasoning, presentCredentials: []))
         #expect(!SnappyProviderAvailability.isSelectable(.local, for: .transcription, presentCredentials: []))
     }
 

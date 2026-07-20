@@ -18,6 +18,7 @@ import path from "node:path";
 
 import { readConfigFromEnvironment } from "./config.js";
 import { createCloudProviders } from "./providers/cloudProviders.js";
+import { createLocalReasoningProvider } from "./providers/localReasoningProvider.js";
 import { createLocalSpeechProvider } from "./providers/localSpeechProvider.js";
 import { createLocalTranscriptionProvider } from "./providers/localTranscriptionProvider.js";
 import { createKokoroSpeechEngine } from "./runtimes/kokoroSpeechEngine.js";
@@ -25,10 +26,12 @@ import {
   ChildRuntimeSupervisor,
   type ChildRuntimeId,
 } from "./runtimes/childRuntimeSupervisor.js";
+import { combineChildRuntimeGateways } from "./runtimes/combinedChildRuntimeGateway.js";
 import {
   createNodeWhisperRuntime,
   defaultWhisperModelPath,
 } from "./runtimes/nodeWhisperRuntime.js";
+import { createNodeLmStudioRuntime } from "./runtimes/nodeLmStudioRuntime.js";
 import {
   createRoutingHandlers,
   RoutingConfigStore,
@@ -95,17 +98,45 @@ function main(): void {
     serverBinaryPath: config.whisperServerBinaryPath ?? "whisper-server",
     modelPath: defaultWhisperModelPath(modelsDirectoryPath),
   });
-  const childRuntimeSupervisor = new ChildRuntimeSupervisor(nodeWhisperRuntime.gateway);
+
+  // The local Reasoning Runtime (Qwen3-VL via LM Studio): a headless server the
+  // Sidecar drives through the `lms` CLI, started lazily when Reasoning is routed
+  // local (ADR-0002, ADR-0006). The Model Slot is read live from the routing
+  // config so switching Slots reloads the right model without a rewire.
+  const nodeLmStudioRuntime = createNodeLmStudioRuntime({
+    modelSlot: routingConfigStore.current().reasoning.modelSlot,
+  });
+
+  // One supervisor owns both child Runtimes; the combined gateway dispatches each
+  // call to the Runtime that owns it.
+  const childRuntimeSupervisor = new ChildRuntimeSupervisor(
+    combineChildRuntimeGateways({
+      whisper: nodeWhisperRuntime.gateway,
+      lmStudio: nodeLmStudioRuntime.gateway,
+    }),
+  );
   // Local Transcription is ready only when its weights are provisioned AND the
   // supervised whisper process is healthy.
   const isLocalTranscriptionReady = () =>
     provisioningController.isRuntimeReady("whisper") && childRuntimeSupervisor.isReady("whisper");
+  // Local Reasoning is ready only when LM Studio + weights are provisioned AND the
+  // headless LM Studio server is healthy.
+  const isLocalReasoningReady = () =>
+    provisioningController.isRuntimeReady("lmStudio") && childRuntimeSupervisor.isReady("lmStudio");
 
-  // Cloud Providers plus the local Providers wired so far (Speech / Transcription).
-  // Local Reasoning is registered in a later slice.
+  // Cloud Providers plus every local Provider wired so far (Speech / Transcription /
+  // Reasoning). Reasoning is the last and highest-risk swap (ADR-0012).
   const cloudProviders = createCloudProviders(config, globalThis.fetch);
   const providers: ProviderRegistry = {
-    reasoning: { cloud: cloudProviders.handleChat },
+    reasoning: {
+      cloud: cloudProviders.handleChat,
+      local: createLocalReasoningProvider({
+        isRuntimeReady: isLocalReasoningReady,
+        streamChatCompletion: nodeLmStudioRuntime.streamChatCompletion,
+        downscaleScreenshot: nodeLmStudioRuntime.downscaleScreenshot,
+        getModelSlot: () => routingConfigStore.current().reasoning.modelSlot,
+      }),
+    },
     transcription: { cloud: cloudProviders.handleTranscribeToken },
     speech: {
       cloud: cloudProviders.handleTextToSpeech,
@@ -128,6 +159,7 @@ function main(): void {
     config,
     isLocalSpeechReady: () => provisioningController.isRuntimeReady("kokoro"),
     isLocalTranscriptionReady,
+    isLocalReasoningReady,
   });
   const provisioningHandlers = createProvisioningHttpHandlers(provisioningController, PROVISIONING_MANIFEST);
   const handlers: EndpointContractHandlers = { ...routeHandlers, handleTranscribe, reportStatus, ...provisioningHandlers };

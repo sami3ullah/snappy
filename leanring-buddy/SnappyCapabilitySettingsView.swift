@@ -143,6 +143,8 @@ struct SnappyCapabilitySettingsView: View {
         if capability == .reasoning, selection.provider == .cloud {
             return AnyView(reasoningModelSlotPicker(selection: selection))
         }
+        // Local Reasoning has a single provisionable Model Slot in v1 (Qwen3-VL 8B),
+        // so it needs no Slot picker; the heavier 30B Slot is deferred (spec).
         if capability == .speech {
             // Local Kokoro has 54 named Voices to pick from; cloud ElevenLabs takes
             // a free-form voice id.
@@ -345,7 +347,29 @@ struct SnappyCapabilitySettingsView: View {
         var updatedSelection = companionManager.routingConfiguration.selection(for: capability)
         guard updatedSelection.provider != providerKind else { return }
         updatedSelection.provider = providerKind
+        // A cloud Model Slot (a Claude id) is meaningless to a local Runtime and
+        // vice versa, so switching Provider resets the Slot to that Provider's
+        // default. This also keeps the memory-budget estimate accurate, since it
+        // keys off the Model Slot. The Voice is Provider-independent, so it stays.
+        updatedSelection.modelSlot = Self.defaultModelSlot(for: capability, providerKind: providerKind)
         applySelection(updatedSelection, for: capability)
+    }
+
+    /// The Model Slot a Capability defaults to for a given Provider, mirroring the
+    /// Sidecar's `DEFAULT_ROUTING_CONFIG` (cloud) and the local Model Slots each
+    /// local Runtime loads.
+    private static func defaultModelSlot(
+        for capability: SnappyCapability,
+        providerKind: SnappyProviderKind
+    ) -> String {
+        switch (capability, providerKind) {
+        case (.reasoning, .cloud): return "claude-sonnet-4-6"
+        case (.reasoning, .local): return "qwen3-vl-8b"
+        case (.transcription, .cloud): return "u3-rt-pro"
+        case (.transcription, .local): return "large-v3-turbo"
+        case (.speech, .cloud): return "eleven_flash_v2_5"
+        case (.speech, .local): return "kokoro-82m"
+        }
     }
 
     /// The single path every selection control (Provider, Model Slot, Voice) goes

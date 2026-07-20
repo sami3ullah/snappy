@@ -13,7 +13,8 @@ import type { Capability, ProviderId, SnappyRoutingConfig } from "./snappyConfig
  *     verified (ADR-0009: not ready until weights verify).
  *   - local Transcription -> ready when the whisper Runtime is provisioned and its
  *     supervised child process is healthy (ADR-0006).
- *   - local Reasoning -> not ready (no local Runtime wired yet).
+ *   - local Reasoning -> ready when the LM Studio Runtime is provisioned and its
+ *     headless server is healthy (ADR-0002, ADR-0006).
  */
 
 /** Readiness of one Capability's currently-selected Provider. */
@@ -39,13 +40,21 @@ export function createStatusReporter(options: {
   isLocalSpeechReady: () => boolean;
   /** Whether the local Transcription (whisper) Runtime is provisioned and healthy. */
   isLocalTranscriptionReady: () => boolean;
+  /** Whether the local Reasoning (LM Studio) Runtime is provisioned and healthy. Defaults to not ready. */
+  isLocalReasoningReady?: () => boolean;
 }): () => Promise<Response> {
-  const { getRoutingConfig, config, isLocalSpeechReady, isLocalTranscriptionReady } = options;
+  const {
+    getRoutingConfig,
+    config,
+    isLocalSpeechReady,
+    isLocalTranscriptionReady,
+    isLocalReasoningReady = () => false,
+  } = options;
 
   return () => {
     const routingConfig = getRoutingConfig();
     const report: StatusReport = {
-      reasoning: reasoningStatus(routingConfig.reasoning.provider, config),
+      reasoning: reasoningStatus(routingConfig.reasoning.provider, config, isLocalReasoningReady),
       transcription: transcriptionStatus(routingConfig.transcription.provider, config, isLocalTranscriptionReady),
       speech: speechStatus(routingConfig.speech.provider, config, isLocalSpeechReady),
     };
@@ -58,11 +67,20 @@ export function createStatusReporter(options: {
   };
 }
 
-function reasoningStatus(provider: ProviderId, config: SidecarConfig): CapabilityStatus {
+function reasoningStatus(
+  provider: ProviderId,
+  config: SidecarConfig,
+  isLocalReasoningReady: () => boolean,
+): CapabilityStatus {
   if (provider === "cloud") {
     return cloudStatus(provider, config.anthropicApiKey !== undefined, "Anthropic");
   }
-  return localNotWiredStatus(provider, "on-device Reasoning");
+  // Local Reasoning (Qwen via LM Studio): ready once its weights are provisioned
+  // and the headless LM Studio server is healthy (ADR-0002, ADR-0006).
+  if (isLocalReasoningReady()) {
+    return { provider, ready: true };
+  }
+  return { provider, ready: false, detail: "On-device reasoning (Qwen via LM Studio) is not ready" };
 }
 
 function transcriptionStatus(
@@ -102,8 +120,4 @@ function cloudStatus(provider: ProviderId, hasKey: boolean, providerName: string
     return { provider, ready: true };
   }
   return { provider, ready: false, detail: `${providerName} API key is not configured` };
-}
-
-function localNotWiredStatus(provider: ProviderId, capabilityName: string): CapabilityStatus {
-  return { provider, ready: false, detail: `${capabilityName} is not available yet` };
 }
