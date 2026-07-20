@@ -19,10 +19,6 @@ import SwiftUI
 struct SnappyCapabilitySettingsView: View {
     @ObservedObject var companionManager: CompanionManager
 
-    /// Draft text for each cloud API key field, before the user saves it into the
-    /// Keychain. Never persisted here.
-    @State private var draftCredentialInputs: [SnappyCloudCredential: String] = [:]
-
     /// Draft text for the Speech Voice field, committed on submit rather than on
     /// every keystroke so a config write (and the Sidecar's reconcile) happens once
     /// per edit, not per character.
@@ -293,51 +289,9 @@ struct SnappyCapabilitySettingsView: View {
                 .font(.system(size: 10))
                 .foregroundColor(DS.Colors.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
-            ForEach(SnappyCloudCredential.allCases, id: \.self) { credential in
-                cloudKeyRow(for: credential)
-            }
-        }
-    }
-
-    private func cloudKeyRow(for credential: SnappyCloudCredential) -> some View {
-        let isPresent = companionManager.presentCloudCredentials.contains(credential)
-        return HStack(spacing: 8) {
-            SecureField(
-                isPresent ? "•••••••• (saved)" : "Paste \(displayName(for: credential)) key",
-                text: draftBinding(for: credential)
-            )
-            .textFieldStyle(.plain)
-            .font(.system(size: 11))
-            .foregroundColor(DS.Colors.textSecondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(Color.white.opacity(0.06))
-            )
-
-            Button(action: { saveDraftCredential(credential) }) {
-                Text("Save")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(DS.Colors.textOnAccent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(DS.Colors.accent))
-            }
-            .buttonStyle(.plain)
-            .pointerCursor()
-            .disabled((draftCredentialInputs[credential] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-            if isPresent {
-                Button(action: { companionManager.setCloudCredential(nil, for: credential) }) {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(DS.Colors.textTertiary)
-                }
-                .buttonStyle(.plain)
-                .pointerCursor()
-                .help("Remove this key")
-            }
+            // Shared with first-run onboarding; Settings keeps the remove button so a
+            // saved key can be cleared here.
+            SnappyCloudKeyEntryView(companionManager: companionManager, showsRemoveButton: true)
         }
     }
 
@@ -393,20 +347,6 @@ struct SnappyCapabilitySettingsView: View {
         Task { await companionManager.refreshSidecarStatus() }
     }
 
-    private func saveDraftCredential(_ credential: SnappyCloudCredential) {
-        let draftValue = (draftCredentialInputs[credential] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !draftValue.isEmpty else { return }
-        companionManager.setCloudCredential(draftValue, for: credential)
-        draftCredentialInputs[credential] = ""
-    }
-
-    private func draftBinding(for credential: SnappyCloudCredential) -> Binding<String> {
-        Binding(
-            get: { draftCredentialInputs[credential] ?? "" },
-            set: { draftCredentialInputs[credential] = $0 }
-        )
-    }
-
     // MARK: - Display helpers
 
     private func sectionHeader(_ title: String) -> some View {
@@ -435,14 +375,6 @@ struct SnappyCapabilitySettingsView: View {
         case .reasoning: return "Reasoning"
         case .transcription: return "Transcription"
         case .speech: return "Speech"
-        }
-    }
-
-    private func displayName(for credential: SnappyCloudCredential) -> String {
-        switch credential {
-        case .anthropicApiKey: return "Anthropic"
-        case .assemblyAiApiKey: return "AssemblyAI"
-        case .elevenLabsApiKey: return "ElevenLabs"
         }
     }
 }

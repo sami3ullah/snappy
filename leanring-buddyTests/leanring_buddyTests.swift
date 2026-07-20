@@ -143,13 +143,14 @@ struct leanring_buddyTests {
         #expect(!SnappyProviderAvailability.isSelectable(.cloud, for: .speech, presentCredentials: withAnthropicKey))
     }
 
-    @Test func localSpeechAndReasoningAreSelectableButTranscriptionIsNotYet() async throws {
-        // Issue 05 wires local Speech (Kokoro) and issue 08 wires local Reasoning
-        // (Qwen via LM Studio), both selectable with no keys. Local Transcription
-        // remains a later slice.
+    @Test func everyCapabilityHasASelectableLocalProviderWithNoKeys() async throws {
+        // Issue 05 wires local Speech (Kokoro), issue 07 wires local Transcription
+        // (whisper), and issue 08 wires local Reasoning (Qwen via LM Studio). All
+        // three are selectable with no keys - which is what lets first-run "Run
+        // locally and free" (issue 09) route every Capability on-device.
         #expect(SnappyProviderAvailability.isSelectable(.local, for: .speech, presentCredentials: []))
         #expect(SnappyProviderAvailability.isSelectable(.local, for: .reasoning, presentCredentials: []))
-        #expect(!SnappyProviderAvailability.isSelectable(.local, for: .transcription, presentCredentials: []))
+        #expect(SnappyProviderAvailability.isSelectable(.local, for: .transcription, presentCredentials: []))
     }
 
     // MARK: - Memory budget warning
@@ -259,6 +260,91 @@ struct leanring_buddyTests {
             endpointBaseURL: "http://127.0.0.1:8765"
         )
         #expect(!(cloudProvider is SnappyLocalWhisperTranscriptionProvider))
+    }
+
+    // MARK: - First-run two-tier onboarding (issue 09)
+
+    @Test func localDefaultsRouteEveryCapabilityOnDevice() async throws {
+        // "Run locally and free" writes this config; every Capability must be local
+        // so the app is fully functional with no API keys.
+        let localConfiguration = SnappyRoutingConfiguration.localDefaults
+        #expect(localConfiguration.reasoning.provider == .local)
+        #expect(localConfiguration.transcription.provider == .local)
+        #expect(localConfiguration.speech.provider == .local)
+        // The Speech Voice defaults to Kokoro's fallback so synthesis has a Voice.
+        #expect(localConfiguration.speech.voice == SnappyKokoroVoices.defaultVoice)
+    }
+
+    @Test func provisioningStatusDecodesTheSidecarRunningShape() async throws {
+        // Exactly the payload the Sidecar's controller serializes for a run in
+        // flight (`runtimes` is present but the Shell ignores it; `preflightFailure`
+        // is omitted while there's no failure).
+        let sidecarRunningJSON = """
+        {
+          "phase": "running",
+          "totalBytes": 7957000000,
+          "downloadedBytes": 3200000000,
+          "runtimes": [
+            { "runtimeId": "kokoro", "ready": false, "artifacts": [] }
+          ]
+        }
+        """
+        let status = try JSONDecoder().decode(SnappyProvisioningStatus.self, from: Data(sidecarRunningJSON.utf8))
+
+        #expect(status.phase == .running)
+        #expect(status.totalBytes == 7_957_000_000)
+        #expect(status.downloadedBytes == 3_200_000_000)
+        #expect(status.preflightFailure == nil)
+        #expect(status.isInProgress)
+        #expect(!status.isComplete)
+    }
+
+    @Test func provisioningStatusDecodesAPreflightFailure() async throws {
+        let sidecarFailureJSON = """
+        {
+          "phase": "failed",
+          "totalBytes": 0,
+          "downloadedBytes": 0,
+          "runtimes": [],
+          "preflightFailure": {
+            "reason": "insufficient-disk",
+            "detail": "Not enough free disk space to download the models.",
+            "requiredBytes": 9957000000,
+            "availableBytes": 1000000000
+          }
+        }
+        """
+        let status = try JSONDecoder().decode(SnappyProvisioningStatus.self, from: Data(sidecarFailureJSON.utf8))
+
+        #expect(status.phase == .failed)
+        #expect(status.canRetry)
+        #expect(status.preflightFailure?.reason == "insufficient-disk")
+        // A preflight failure's own detail is the most actionable status line.
+        #expect(status.progressSummary == "Not enough free disk space to download the models.")
+    }
+
+    @Test func provisioningDownloadFractionClampsAndGuardsZeroTotal() async throws {
+        let idle = SnappyProvisioningStatus.idle
+        // Zero total bytes must not divide by zero.
+        #expect(idle.downloadFraction == 0)
+
+        let halfway = SnappyProvisioningStatus(phase: .running, totalBytes: 1000, downloadedBytes: 500, preflightFailure: nil)
+        #expect(halfway.downloadFraction == 0.5)
+
+        // A downloaded count that briefly exceeds the estimate clamps to 1.
+        let overshoot = SnappyProvisioningStatus(phase: .running, totalBytes: 1000, downloadedBytes: 1200, preflightFailure: nil)
+        #expect(overshoot.downloadFraction == 1)
+    }
+
+    @Test func provisioningPhaseHelpersMatchTheLifecycle() async throws {
+        let succeeded = SnappyProvisioningStatus(phase: .succeeded, totalBytes: 100, downloadedBytes: 100, preflightFailure: nil)
+        #expect(succeeded.isComplete)
+        #expect(!succeeded.isInProgress)
+        #expect(!succeeded.canRetry)
+
+        let cancelled = SnappyProvisioningStatus(phase: .cancelled, totalBytes: 100, downloadedBytes: 40, preflightFailure: nil)
+        #expect(cancelled.canRetry)
+        #expect(!cancelled.isComplete)
     }
 
     @Test func endpointBaseURLNormalizesTrailingSlashAndSurroundingWhitespace() async throws {

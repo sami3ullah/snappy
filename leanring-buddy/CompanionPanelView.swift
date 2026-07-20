@@ -24,7 +24,18 @@ struct CompanionPanelView: View {
                 .background(DS.Colors.borderSubtle)
                 .padding(.horizontal, 16)
 
-            if isShowingSnappySettings && companionManager.hasCompletedOnboarding {
+            if !companionManager.isSnappyOnboardingComplete {
+                // First-run two-tier onboarding (issue 09): the jargon-free "Run
+                // locally and free" vs "Use cloud services" choice, local setup
+                // Provisioning progress, and cloud key entry. Takes over the panel
+                // body until a mode is chosen (and, for local, weights are ready).
+                ScrollView {
+                    SnappyFirstRunOnboardingView(companionManager: companionManager)
+                        .padding(.top, 16)
+                        .padding(.horizontal, 16)
+                }
+                .frame(maxHeight: 420)
+            } else if isShowingSnappySettings && companionManager.hasCompletedOnboarding {
                 // The persistent Settings surface: per-Capability Provider / Model
                 // Slot / Voice pickers and cloud API keys. Always reachable after
                 // first run (not first-run-only), even if a permission was revoked.

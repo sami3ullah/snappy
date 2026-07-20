@@ -81,6 +81,18 @@ struct SnappyRoutingConfiguration: Equatable, Codable {
         transcription: SnappyCapabilitySelection(provider: .cloud, modelSlot: "u3-rt-pro", voice: nil),
         speech: SnappyCapabilitySelection(provider: .cloud, modelSlot: "eleven_flash_v2_5", voice: nil)
     )
+
+    /// The all-local configuration first-run onboarding writes when the user picks
+    /// "Run locally and free" (issue 09, ADR-0008). Every Capability routes to its
+    /// on-device Provider with the Model Slot that Runtime provisions, so the app is
+    /// fully functional with no API keys. The Model Slots mirror the Sidecar's local
+    /// Runtimes and the defaults `SnappyCapabilitySettingsView` resets to when a
+    /// Capability is switched to local.
+    static let localDefaults = SnappyRoutingConfiguration(
+        reasoning: SnappyCapabilitySelection(provider: .local, modelSlot: "qwen3-vl-8b", voice: nil),
+        transcription: SnappyCapabilitySelection(provider: .local, modelSlot: "large-v3-turbo", voice: nil),
+        speech: SnappyCapabilitySelection(provider: .local, modelSlot: "kokoro-82m", voice: SnappyKokoroVoices.defaultVoice)
+    )
 }
 
 extension SnappyRoutingConfiguration {

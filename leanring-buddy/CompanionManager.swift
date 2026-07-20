@@ -241,6 +241,170 @@ final class CompanionManager: ObservableObject {
         }
     }
 
+    // MARK: - First-run two-tier onboarding (issue 09, ADR-0008)
+
+    /// UserDefaults keys for the persisted onboarding state, named once so a getter
+    /// and its setter can't drift onto different strings.
+    private static let snappyProviderModeDefaultsKey = "snappyProviderMode"
+    private static let hasCompletedLocalProvisioningDefaultsKey = "hasCompletedLocalProvisioning"
+
+    /// The provider mode the user picked on first run. `.unchosen` means the
+    /// jargon-free either/or ("Run locally and free" vs "Use cloud services") hasn't
+    /// been answered yet and should be shown. Persisted so the choice survives
+    /// restarts; the second-tier Settings surface can still change providers afterward.
+    enum SnappyProviderMode: String {
+        case unchosen
+        case local
+        case cloud
+    }
+
+    /// Backed by UserDefaults so first-run onboarding shows once. Publishing it lets
+    /// the panel switch between the onboarding surface and the normal controls.
+    @Published private(set) var snappyProviderMode: SnappyProviderMode =
+        SnappyProviderMode(rawValue: UserDefaults.standard.string(forKey: CompanionManager.snappyProviderModeDefaultsKey) ?? "") ?? .unchosen
+
+    /// Whether local model Provisioning has ever finished successfully. Persisted so
+    /// a returning local-mode user isn't sent back through onboarding's download
+    /// step; the in-memory `provisioningStatus` resets to `.idle` each launch, while
+    /// the weights stay on disk. This flag gates only whether the *onboarding UI* is
+    /// shown - actual usability is still gated at the request level by the Sidecar's
+    /// per-Provider readiness (`GET /status` → 503 until weights re-verify), so a
+    /// user whose weights were later deleted sees "not ready", never a silent failure.
+    private var hasCompletedLocalProvisioning: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.hasCompletedLocalProvisioningDefaultsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.hasCompletedLocalProvisioningDefaultsKey) }
+    }
+
+    /// The live Provisioning progress driving the onboarding progress bar, polled
+    /// from the Sidecar while a local setup run is in flight.
+    @Published private(set) var provisioningStatus: SnappyProvisioningStatus = .idle
+
+    /// The in-flight polling loop for `GET /provision-status`, cancelled when the run
+    /// reaches a terminal phase or the manager tears down.
+    private var provisioningPollingTask: Task<Void, Never>?
+
+    private var provisioningClient: SnappyProvisioningClient {
+        SnappyProvisioningClient(endpointBaseURL: Self.endpointBaseURL)
+    }
+
+    /// Whether the first-run onboarding is finished, so the panel can show the normal
+    /// controls. Cloud mode is done as soon as it's chosen; local mode is done once
+    /// its weights are provisioned (this session's run, or a previous one).
+    var isSnappyOnboardingComplete: Bool {
+        switch snappyProviderMode {
+        case .unchosen:
+            return false
+        case .cloud:
+            return true
+        case .local:
+            return hasCompletedLocalProvisioning || provisioningStatus.isComplete
+        }
+    }
+
+    /// "Use cloud services": records the cloud choice and finishes onboarding. The
+    /// routing config already defaults to the cloud Providers, and keys are entered
+    /// through the normal cloud-key UI, so this only needs to record the mode.
+    func chooseCloudProviderMode() {
+        setSnappyProviderMode(.cloud)
+    }
+
+    /// "Run locally and free": writes the all-local routing config and kicks off the
+    /// one-click Provisioning of every local Runtime's weights. The app becomes
+    /// usable once Provisioning succeeds (Providers gate on "ready").
+    func chooseLocalProviderMode() {
+        setSnappyProviderMode(.local)
+        applyRoutingConfiguration(.localDefaults)
+        startLocalProvisioning()
+    }
+
+    /// Starts (or retries) the local Provisioning run and begins polling its progress.
+    /// Safe to call again after a failure or cancellation - the Sidecar resumes
+    /// partial downloads and skips already-verified artifacts (ADR-0009).
+    func startLocalProvisioning() {
+        provisioningPollingTask?.cancel()
+        provisioningPollingTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            do {
+                self.provisioningStatus = try await self.provisioningClient.startProvisioning()
+            } catch {
+                print("⚠️ Snappy: failed to start Provisioning: \(error)")
+                return
+            }
+            await self.pollProvisioningStatusUntilTerminal()
+        }
+    }
+
+    /// Cancels the in-flight local Provisioning run. Partial downloads are kept for
+    /// resume, so the user can pick "Set up local mode" again later.
+    func cancelLocalProvisioning() {
+        provisioningPollingTask?.cancel()
+        provisioningPollingTask = nil
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            do {
+                self.provisioningStatus = try await self.provisioningClient.cancelProvisioning()
+            } catch {
+                print("⚠️ Snappy: failed to cancel Provisioning: \(error)")
+            }
+        }
+    }
+
+    /// Polls `GET /provision-status` on a fixed cadence, publishing each snapshot,
+    /// until the run reaches a terminal phase (succeeded / failed / cancelled) or the
+    /// task is cancelled. On success it records the durable completion flag and
+    /// refreshes readiness so the panel reflects the now-ready local Providers.
+    private func pollProvisioningStatusUntilTerminal() async {
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            } catch {
+                return // Task was cancelled while sleeping.
+            }
+            guard !Task.isCancelled else { return }
+
+            let latestStatus: SnappyProvisioningStatus
+            do {
+                latestStatus = try await provisioningClient.fetchProvisioningStatus()
+            } catch {
+                // A transient poll failure (Sidecar briefly busy) shouldn't end the
+                // loop; keep the last snapshot and try again on the next tick.
+                continue
+            }
+            provisioningStatus = latestStatus
+
+            if latestStatus.isComplete {
+                hasCompletedLocalProvisioning = true
+                await refreshSidecarStatus()
+                return
+            }
+            if latestStatus.canRetry {
+                // Failed or cancelled: stop polling and let the UI offer a retry.
+                return
+            }
+        }
+    }
+
+    private func setSnappyProviderMode(_ mode: SnappyProviderMode) {
+        snappyProviderMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.snappyProviderModeDefaultsKey)
+    }
+
+    /// Replaces the entire routing configuration at once (used by first-run local
+    /// setup), persisting it and reconciling the same side effects `updateSelection`
+    /// keeps in sync: the cloud Reasoning model mirror and the transcription backend.
+    private func applyRoutingConfiguration(_ configuration: SnappyRoutingConfiguration) {
+        guard configuration != routingConfiguration else { return }
+        routingConfiguration = configuration
+        persistRoutingConfiguration()
+
+        if configuration.reasoning.provider == .cloud, claudeAPI.model != configuration.reasoning.modelSlot {
+            claudeAPI.model = configuration.reasoning.modelSlot
+            selectedModel = configuration.reasoning.modelSlot
+            UserDefaults.standard.set(configuration.reasoning.modelSlot, forKey: "selectedClaudeModel")
+        }
+        applyTranscriptionProviderForCurrentConfig()
+    }
+
     /// User preference for whether the Clicky cursor should be shown.
     /// When toggled off, the overlay is hidden and push-to-talk is disabled.
     /// Persisted to UserDefaults so the choice survives app restarts.
@@ -445,6 +609,8 @@ final class CompanionManager: ObservableObject {
 
         currentResponseTask?.cancel()
         currentResponseTask = nil
+        provisioningPollingTask?.cancel()
+        provisioningPollingTask = nil
         shortcutTransitionCancellable?.cancel()
         voiceStateCancellable?.cancel()
         audioPowerCancellable?.cancel()
