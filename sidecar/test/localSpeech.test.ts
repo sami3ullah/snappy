@@ -78,11 +78,13 @@ async function boot(options: {
     config,
     // Mirror the engine's readiness so the status tests still exercise both states.
     isLocalSpeechReady: () => options.engine.isReady(),
+    isLocalTranscriptionReady: () => false,
   });
   const handlers: EndpointContractHandlers = {
     ...routeHandlers,
     reportStatus,
-    // These tests don't drive Provisioning; stub the surface to satisfy the server.
+    // These tests don't drive local Transcription or Provisioning; stub them.
+    handleTranscribe: () => Promise.resolve(new Response("{}", { status: 200 })),
     startProvisioning: () => Promise.resolve(new Response("{}", { status: 202 })),
     reportProvisioningStatus: () => Promise.resolve(new Response("{}", { status: 200 })),
     cancelProvisioning: () => Promise.resolve(new Response("{}", { status: 200 })),

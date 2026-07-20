@@ -11,7 +11,9 @@ import type { Capability, ProviderId, SnappyRoutingConfig } from "./snappyConfig
  *   - cloud   -> ready when its API key is present (credentials-gating).
  *   - local Speech -> ready when the Kokoro Runtime's weights are provisioned and
  *     verified (ADR-0009: not ready until weights verify).
- *   - local Reasoning / Transcription -> not ready (no local Runtime wired yet).
+ *   - local Transcription -> ready when the whisper Runtime is provisioned and its
+ *     supervised child process is healthy (ADR-0006).
+ *   - local Reasoning -> not ready (no local Runtime wired yet).
  */
 
 /** Readiness of one Capability's currently-selected Provider. */
@@ -35,14 +37,16 @@ export function createStatusReporter(options: {
   config: SidecarConfig;
   /** Whether the local Speech (Kokoro) weights are provisioned and verified. */
   isLocalSpeechReady: () => boolean;
+  /** Whether the local Transcription (whisper) Runtime is provisioned and healthy. */
+  isLocalTranscriptionReady: () => boolean;
 }): () => Promise<Response> {
-  const { getRoutingConfig, config, isLocalSpeechReady } = options;
+  const { getRoutingConfig, config, isLocalSpeechReady, isLocalTranscriptionReady } = options;
 
   return () => {
     const routingConfig = getRoutingConfig();
     const report: StatusReport = {
       reasoning: reasoningStatus(routingConfig.reasoning.provider, config),
-      transcription: transcriptionStatus(routingConfig.transcription.provider, config),
+      transcription: transcriptionStatus(routingConfig.transcription.provider, config, isLocalTranscriptionReady),
       speech: speechStatus(routingConfig.speech.provider, config, isLocalSpeechReady),
     };
     return Promise.resolve(
@@ -61,11 +65,20 @@ function reasoningStatus(provider: ProviderId, config: SidecarConfig): Capabilit
   return localNotWiredStatus(provider, "on-device Reasoning");
 }
 
-function transcriptionStatus(provider: ProviderId, config: SidecarConfig): CapabilityStatus {
+function transcriptionStatus(
+  provider: ProviderId,
+  config: SidecarConfig,
+  isLocalTranscriptionReady: () => boolean,
+): CapabilityStatus {
   if (provider === "cloud") {
     return cloudStatus(provider, config.assemblyAiApiKey !== undefined, "AssemblyAI");
   }
-  return localNotWiredStatus(provider, "on-device Transcription");
+  // Local Transcription (whisper): ready once its weights are provisioned and the
+  // supervised child process is healthy (ADR-0003, ADR-0006).
+  if (isLocalTranscriptionReady()) {
+    return { provider, ready: true };
+  }
+  return { provider, ready: false, detail: "On-device transcription (whisper) is not ready" };
 }
 
 function speechStatus(

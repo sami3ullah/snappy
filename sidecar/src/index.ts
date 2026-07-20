@@ -19,13 +19,26 @@ import path from "node:path";
 import { readConfigFromEnvironment } from "./config.js";
 import { createCloudProviders } from "./providers/cloudProviders.js";
 import { createLocalSpeechProvider } from "./providers/localSpeechProvider.js";
+import { createLocalTranscriptionProvider } from "./providers/localTranscriptionProvider.js";
 import { createKokoroSpeechEngine } from "./runtimes/kokoroSpeechEngine.js";
+import {
+  ChildRuntimeSupervisor,
+  type ChildRuntimeId,
+} from "./runtimes/childRuntimeSupervisor.js";
+import {
+  createNodeWhisperRuntime,
+  defaultWhisperModelPath,
+} from "./runtimes/nodeWhisperRuntime.js";
 import {
   createRoutingHandlers,
   RoutingConfigStore,
   type ProviderRegistry,
 } from "./capabilityRouter.js";
-import { loadRoutingConfig, type LocalRuntimeId } from "./snappyConfig.js";
+import {
+  desiredLocalRuntimes,
+  loadRoutingConfig,
+  type SnappyRoutingConfig,
+} from "./snappyConfig.js";
 import { createStatusReporter } from "./statusReporter.js";
 import { ProvisioningController } from "./provisioning/controller.js";
 import { ProvisioningOrchestrator } from "./provisioning/orchestrator.js";
@@ -74,8 +87,22 @@ function main(): void {
   // "not ready" until that engine is wired (see kokoroSpeechEngine.ts).
   const kokoroSpeechEngine = createKokoroSpeechEngine(() => provisioningController.isRuntimeReady("kokoro"));
 
-  // Cloud Providers plus the one local Provider wired so far (Speech / Kokoro).
-  // Later slices register local Reasoning and Transcription under the `local` key.
+  // The local Transcription Runtime (whisper.cpp): a supervised child process
+  // started lazily when Transcription is routed local (ADR-0003, ADR-0006). The
+  // supervisor keeps only the currently-needed child Runtimes alive; the whisper
+  // transcribe call is the Provider -> Runtime seam.
+  const nodeWhisperRuntime = createNodeWhisperRuntime({
+    serverBinaryPath: config.whisperServerBinaryPath ?? "whisper-server",
+    modelPath: defaultWhisperModelPath(modelsDirectoryPath),
+  });
+  const childRuntimeSupervisor = new ChildRuntimeSupervisor(nodeWhisperRuntime.gateway);
+  // Local Transcription is ready only when its weights are provisioned AND the
+  // supervised whisper process is healthy.
+  const isLocalTranscriptionReady = () =>
+    provisioningController.isRuntimeReady("whisper") && childRuntimeSupervisor.isReady("whisper");
+
+  // Cloud Providers plus the local Providers wired so far (Speech / Transcription).
+  // Local Reasoning is registered in a later slice.
   const cloudProviders = createCloudProviders(config, globalThis.fetch);
   const providers: ProviderRegistry = {
     reasoning: { cloud: cloudProviders.handleChat },
@@ -90,23 +117,37 @@ function main(): void {
     getRoutingConfig: () => routingConfigStore.current(),
     providers,
   });
+  // Local Transcription diverges from the Endpoint Contract (record -> POST ->
+  // transcript), so `/transcribe` is its own dedicated handler, not a router slot.
+  const handleTranscribe = createLocalTranscriptionProvider({
+    isRuntimeReady: isLocalTranscriptionReady,
+    transcribe: nodeWhisperRuntime.transcribe,
+  });
   const reportStatus = createStatusReporter({
     getRoutingConfig: () => routingConfigStore.current(),
     config,
     isLocalSpeechReady: () => provisioningController.isRuntimeReady("kokoro"),
+    isLocalTranscriptionReady,
   });
   const provisioningHandlers = createProvisioningHttpHandlers(provisioningController, PROVISIONING_MANIFEST);
-  const handlers: EndpointContractHandlers = { ...routeHandlers, reportStatus, ...provisioningHandlers };
+  const handlers: EndpointContractHandlers = { ...routeHandlers, handleTranscribe, reportStatus, ...provisioningHandlers };
   const server = createSidecarServer(handlers);
 
-  // Learn which weights are already on disk so readiness is correct from boot.
-  void provisioningController.refreshReadiness();
+  // Learn which weights are already on disk so readiness is correct from boot,
+  // then start the child Runtimes the current config needs.
+  void provisioningController.refreshReadiness().then(() =>
+    reconcileChildRuntimes(routingConfigStore.current(), childRuntimeSupervisor),
+  );
 
   server.listen(config.port, "127.0.0.1", () => {
     console.log(`[sidecar] Listening on http://127.0.0.1:${config.port}`);
   });
 
-  const stopWatchingConfig = startConfigFileReconciliation(config.configFilePath, routingConfigStore);
+  const stopWatchingConfig = startConfigFileReconciliation(
+    config.configFilePath,
+    routingConfigStore,
+    childRuntimeSupervisor,
+  );
 
   let stopWatchdog: (() => void) | undefined;
 
@@ -121,6 +162,8 @@ function main(): void {
   const shutDownCleanly = () => {
     stopWatchingConfig();
     stopWatchdog?.();
+    // Tear down any child Runtimes so none linger after the Sidecar exits.
+    void childRuntimeSupervisor.stopAll();
     server.close(() => process.exit(0));
   };
 
@@ -143,6 +186,7 @@ function main(): void {
 function startConfigFileReconciliation(
   configFilePath: string | undefined,
   routingConfigStore: RoutingConfigStore,
+  childRuntimeSupervisor: ChildRuntimeSupervisor,
 ): () => void {
   if (configFilePath === undefined) {
     return () => {};
@@ -160,8 +204,8 @@ function startConfigFileReconciliation(
       if (changedFileName !== null && changedFileName !== configFileName) {
         return;
       }
-      const desiredRuntimes = routingConfigStore.reload();
-      reportReconciliation(desiredRuntimes);
+      routingConfigStore.reload();
+      void reconcileChildRuntimes(routingConfigStore.current(), childRuntimeSupervisor);
     });
   } catch (error) {
     // The directory may not exist yet at boot; that's fine - the store already
@@ -174,17 +218,22 @@ function startConfigFileReconciliation(
 }
 
 /**
- * Logs which local Runtimes the reconciled config wants running. Actually
- * starting and stopping those Runtimes is a later slice; today, with only cloud
- * Providers, this set is empty unless the user selected a not-yet-wired local
- * Provider.
+ * Reconciles the running child Runtimes with what the config needs: starts the
+ * child Runtimes for locally-routed Capabilities and stops the rest (ADR-0006
+ * lazy, per-Provider startup). Kokoro is excluded because it runs in-process, not
+ * as a child - so a config wanting local Speech contributes no child Runtime here.
  */
-function reportReconciliation(desiredLocalRuntimes: Set<LocalRuntimeId>): void {
-  if (desiredLocalRuntimes.size === 0) {
-    console.log("[sidecar] Routing config changed; no local Runtimes required");
-    return;
+async function reconcileChildRuntimes(
+  routingConfig: SnappyRoutingConfig,
+  childRuntimeSupervisor: ChildRuntimeSupervisor,
+): Promise<void> {
+  const desiredChildRuntimes = new Set<ChildRuntimeId>();
+  for (const runtimeId of desiredLocalRuntimes(routingConfig)) {
+    if (runtimeId === "whisper" || runtimeId === "lmStudio") {
+      desiredChildRuntimes.add(runtimeId);
+    }
   }
-  console.log(`[sidecar] Routing config changed; desired local Runtimes: ${[...desiredLocalRuntimes].join(", ")}`);
+  await childRuntimeSupervisor.reconcile(desiredChildRuntimes);
 }
 
 main();

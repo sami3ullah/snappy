@@ -100,10 +100,12 @@ function boot(options?: { networkOnline?: boolean }): {
     getRoutingConfig: () => LOCAL_SPEECH_CONFIG,
     config,
     isLocalSpeechReady: () => controller.isRuntimeReady("kokoro"),
+    isLocalTranscriptionReady: () => false,
   });
   const handlers: EndpointContractHandlers = {
     ...routeHandlers,
     reportStatus,
+    handleTranscribe: () => Promise.resolve(new Response("{}", { status: 200 })),
     ...createProvisioningHttpHandlers(controller, TEST_MANIFEST),
   };
 

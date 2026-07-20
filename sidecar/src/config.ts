@@ -26,6 +26,12 @@ export interface SidecarConfig {
    * and arrive as the fields above. (spec ADR-0008)
    */
   configFilePath?: string;
+  /**
+   * Absolute path to the bundled `whisper-server` binary used by the local
+   * Transcription Runtime (ADR-0003). Provided by the Shell/packaging (issue 10);
+   * absent in dev, where the whisper Runtime simply reports "not ready".
+   */
+  whisperServerBinaryPath?: string;
 }
 
 /** Default port. Must match `SnappyEndpointConfiguration.defaultLocalSidecarPort` in the Shell. */
@@ -45,6 +51,7 @@ export function readConfigFromEnvironment(environment: NodeJS.ProcessEnv): Sidec
     elevenLabsApiKey: nonEmptyOrUndefined(environment.ELEVENLABS_API_KEY),
     elevenLabsVoiceId: nonEmptyOrUndefined(environment.ELEVENLABS_VOICE_ID),
     configFilePath: nonEmptyOrUndefined(environment.SNAPPY_CONFIG_PATH),
+    whisperServerBinaryPath: nonEmptyOrUndefined(environment.SNAPPY_WHISPER_SERVER_PATH),
   };
 }
 

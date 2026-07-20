@@ -36,6 +36,23 @@ enum BuddyTranscriptionProviderFactory {
         case appleSpeech = "apple"
     }
 
+    /// Resolves the transcription backend for the current routing config. When
+    /// Transcription is routed to the local Provider, this returns the on-device
+    /// whisper path (record -> POST -> transcript); otherwise it falls back to the
+    /// existing cloud/Apple resolution, leaving the cloud token -> WebSocket path
+    /// intact (ADR-0003, issue 07).
+    static func makeProvider(
+        useLocalTranscription: Bool,
+        endpointBaseURL: String
+    ) -> any BuddyTranscriptionProvider {
+        if useLocalTranscription {
+            let provider = SnappyLocalWhisperTranscriptionProvider(endpointBaseURL: endpointBaseURL)
+            print("🎙️ Transcription: using \(provider.displayName)")
+            return provider
+        }
+        return makeDefaultProvider()
+    }
+
     static func makeDefaultProvider() -> any BuddyTranscriptionProvider {
         let provider = resolveProvider()
         print("🎙️ Transcription: using \(provider.displayName)")

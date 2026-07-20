@@ -196,6 +196,24 @@ final class CompanionManager: ObservableObject {
             selectedModel = selection.modelSlot
             UserDefaults.standard.set(selection.modelSlot, forKey: "selectedClaudeModel")
         }
+
+        // Switch the Shell's transcription backend to match the routing: on-device
+        // whisper when Transcription is local, cloud/Apple otherwise (ADR-0003).
+        if capability == .transcription {
+            applyTranscriptionProviderForCurrentConfig()
+        }
+    }
+
+    /// Points the dictation manager at the transcription backend the current config
+    /// selects - the on-device whisper path for local, or the cloud/Apple default.
+    /// The whisper path posts recorded clips to the Sidecar's `/transcribe` route.
+    private func applyTranscriptionProviderForCurrentConfig() {
+        let useLocalTranscription = routingConfiguration.transcription.provider == .local
+        let transcriptionProvider = BuddyTranscriptionProviderFactory.makeProvider(
+            useLocalTranscription: useLocalTranscription,
+            endpointBaseURL: Self.endpointBaseURL
+        )
+        buddyDictationManager.setTranscriptionProvider(transcriptionProvider)
     }
 
     /// A memory warning to show before applying `proposedConfiguration`, or `nil`
@@ -298,6 +316,10 @@ final class CompanionManager: ObservableObject {
         if effectiveConfiguration != onDiskConfiguration {
             try? snappyConfigurationStore.save(effectiveConfiguration)
         }
+
+        // Point the dictation manager at the transcription backend the config
+        // selects (on-device whisper when Transcription is routed local).
+        applyTranscriptionProviderForCurrentConfig()
     }
 
     func start() {

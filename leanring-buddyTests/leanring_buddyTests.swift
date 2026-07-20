@@ -234,6 +234,32 @@ struct leanring_buddyTests {
         #expect(chunker.flushRemaining(accumulatedText: "[POINT:none]") == nil)
     }
 
+    // MARK: - Local whisper Transcription path (issue 07)
+
+    @Test func localWhisperTranscriptionProviderNeedsNoKeyAndNoSpeechPermission() async throws {
+        let provider = SnappyLocalWhisperTranscriptionProvider(endpointBaseURL: "http://127.0.0.1:8765")
+        // On-device transcription has no API key and doesn't use Apple's Speech
+        // recognizer, so it's always "configured" and needs no speech permission.
+        #expect(provider.isConfigured)
+        #expect(provider.unavailableExplanation == nil)
+        #expect(!provider.requiresSpeechRecognitionPermission)
+        #expect(provider.displayName == "On-device (Whisper)")
+    }
+
+    @Test func factoryPicksLocalWhisperWhenTranscriptionIsRoutedLocal() async throws {
+        let localProvider = BuddyTranscriptionProviderFactory.makeProvider(
+            useLocalTranscription: true,
+            endpointBaseURL: "http://127.0.0.1:8765"
+        )
+        #expect(localProvider is SnappyLocalWhisperTranscriptionProvider)
+        // The cloud/Apple path stays intact and is NOT the local whisper provider.
+        let cloudProvider = BuddyTranscriptionProviderFactory.makeProvider(
+            useLocalTranscription: false,
+            endpointBaseURL: "http://127.0.0.1:8765"
+        )
+        #expect(!(cloudProvider is SnappyLocalWhisperTranscriptionProvider))
+    }
+
     @Test func endpointBaseURLNormalizesTrailingSlashAndSurroundingWhitespace() async throws {
         let resolvedForTrailingSlash = SnappyEndpointConfiguration.resolveBaseURL(
             configuredValue: "https://your-worker-name.your-subdomain.workers.dev/"

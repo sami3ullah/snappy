@@ -15,6 +15,12 @@ export interface EndpointContractHandlers {
   handleTextToSpeech(requestBody: string): Promise<Response>;
   /** `POST /transcribe-token` - a short-lived cloud Transcription token. */
   handleTranscribeToken(): Promise<Response>;
+  /**
+   * `POST /transcribe` - local batch Transcription: the raw recorded audio clip in,
+   * one transcript out (ADR-0003). Distinct from the cloud `/transcribe-token`
+   * path; the request body is binary audio, not JSON.
+   */
+  handleTranscribe(audio: Uint8Array): Promise<Response>;
   /** `GET /status` - per-Capability ready/not-ready state for the Shell's UI. */
   reportStatus(): Promise<Response>;
   /** `POST /provision` - starts (or reports) a background Provisioning run. */
@@ -101,6 +107,13 @@ async function handleRequest(
     return;
   }
 
+  if (requestPath === "/transcribe") {
+    // The body is the raw recorded audio clip (binary), not JSON, so read it as bytes.
+    const audio = await readRequestBodyBytes(request);
+    await writeWebResponse(await handlers.handleTranscribe(audio), response);
+    return;
+  }
+
   response.writeHead(404, { "content-type": "text/plain" });
   response.end("Not found");
 }
@@ -111,6 +124,16 @@ function readRequestBody(request: http.IncomingMessage): Promise<string> {
     const chunks: Buffer[] = [];
     request.on("data", (chunk: Buffer) => chunks.push(chunk));
     request.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+    request.on("error", reject);
+  });
+}
+
+/** Buffers the full request body as raw bytes (for binary payloads like audio). */
+function readRequestBodyBytes(request: http.IncomingMessage): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => resolve(new Uint8Array(Buffer.concat(chunks))));
     request.on("error", reject);
   });
 }
