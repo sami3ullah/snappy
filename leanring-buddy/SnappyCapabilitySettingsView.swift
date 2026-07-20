@@ -45,6 +45,7 @@ struct SnappyCapabilitySettingsView: View {
             Divider().background(DS.Colors.borderSubtle)
             cloudKeysSection
         }
+        .task { await companionManager.refreshSidecarStatus() }
         .alert(item: $pendingMemoryWarning) { warning in
             Alert(
                 title: Text("Memory-heavy selection"),
@@ -81,6 +82,10 @@ struct SnappyCapabilitySettingsView: View {
 
             if let modelOrVoiceControl = secondaryControl(for: capability, selection: selection) {
                 modelOrVoiceControl
+            }
+
+            if let readinessNote = readinessNote(for: capability, selection: selection) {
+                readinessNote
             }
         }
         .padding(.vertical, 2)
@@ -138,10 +143,77 @@ struct SnappyCapabilitySettingsView: View {
         if capability == .reasoning, selection.provider == .cloud {
             return AnyView(reasoningModelSlotPicker(selection: selection))
         }
-        if capability == .speech, selection.provider == .cloud {
+        if capability == .speech {
+            // Local Kokoro has 54 named Voices to pick from; cloud ElevenLabs takes
+            // a free-form voice id.
+            if selection.provider == .local {
+                return AnyView(kokoroVoicePicker(selection: selection))
+            }
             return AnyView(speechVoiceField(selection: selection))
         }
         return nil
+    }
+
+    /// A dropdown of Kokoro's 54 Voices, shown when Speech is routed locally.
+    private func kokoroVoicePicker(selection: SnappyCapabilitySelection) -> some View {
+        HStack(spacing: 8) {
+            Text("Voice")
+                .font(.system(size: 11))
+                .foregroundColor(DS.Colors.textTertiary)
+
+            Picker("", selection: Binding(
+                get: { selection.voice ?? SnappyKokoroVoices.defaultVoice },
+                set: { newVoice in
+                    var updatedSelection = selection
+                    updatedSelection.voice = newVoice
+                    applySelection(updatedSelection, for: .speech)
+                }
+            )) {
+                ForEach(SnappyKokoroVoices.all, id: \.self) { voiceID in
+                    Text(SnappyKokoroVoices.displayName(for: voiceID)).tag(voiceID)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .font(.system(size: 11))
+            .pointerCursor()
+
+            Spacer()
+        }
+    }
+
+    /// A "not ready" note for a Capability whose selected Provider's Runtime isn't
+    /// available yet (e.g. local Kokoro before its voice model is installed), read
+    /// from the Sidecar's `GET /status`.
+    private func readinessNote(
+        for capability: SnappyCapability,
+        selection: SnappyCapabilitySelection
+    ) -> AnyView? {
+        guard let status = capabilityStatus(for: capability),
+              status.provider == selection.provider.rawValue,
+              !status.ready else {
+            return nil
+        }
+        return AnyView(
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 9))
+                    .foregroundColor(DS.Colors.warning)
+                Text(status.detail ?? "Not ready")
+                    .font(.system(size: 10))
+                    .foregroundColor(DS.Colors.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+            }
+        )
+    }
+
+    private func capabilityStatus(for capability: SnappyCapability) -> SnappyCapabilityStatus? {
+        switch capability {
+        case .reasoning: return companionManager.sidecarStatus?.reasoning
+        case .transcription: return companionManager.sidecarStatus?.transcription
+        case .speech: return companionManager.sidecarStatus?.speech
+        }
     }
 
     private func reasoningModelSlotPicker(selection: SnappyCapabilitySelection) -> some View {
@@ -293,6 +365,8 @@ struct SnappyCapabilitySettingsView: View {
             return
         }
         companionManager.updateSelection(selection, for: capability)
+        // Readiness is reported per selected Provider, so re-check after switching.
+        Task { await companionManager.refreshSidecarStatus() }
     }
 
     private func saveDraftCredential(_ credential: SnappyCloudCredential) {

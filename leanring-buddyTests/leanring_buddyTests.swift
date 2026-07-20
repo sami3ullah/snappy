@@ -143,10 +143,12 @@ struct leanring_buddyTests {
         #expect(!SnappyProviderAvailability.isSelectable(.cloud, for: .speech, presentCredentials: withAnthropicKey))
     }
 
-    @Test func localProviderIsNotSelectableInTheCloudGreenBaseline() async throws {
-        for capability in SnappyCapability.allCases {
-            #expect(!SnappyProviderAvailability.isSelectable(.local, for: capability, presentCredentials: []))
-        }
+    @Test func localSpeechIsSelectableButOtherLocalProvidersAreNotYet() async throws {
+        // Issue 05 wires local Speech (Kokoro); Reasoning and Transcription remain
+        // cloud-only until their later slices.
+        #expect(SnappyProviderAvailability.isSelectable(.local, for: .speech, presentCredentials: []))
+        #expect(!SnappyProviderAvailability.isSelectable(.local, for: .reasoning, presentCredentials: []))
+        #expect(!SnappyProviderAvailability.isSelectable(.local, for: .transcription, presentCredentials: []))
     }
 
     // MARK: - Memory budget warning
@@ -180,6 +182,56 @@ struct leanring_buddyTests {
         )
 
         #expect(!SnappyMemoryBudget.shouldWarn(for: modestConfiguration, physicalMemoryBytes: thirtyTwoGigabytes))
+    }
+
+    // MARK: - Sentence-streaming chunker (issue 05)
+
+    @Test func chunkerEmitsSentencesOnlyOnceTheyComplete() async throws {
+        var chunker = SpeechSentenceChunker()
+
+        // Incomplete sentence yields nothing yet.
+        #expect(chunker.ingest(accumulatedText: "Hello there").isEmpty)
+        // Completing the sentence (punctuation + following space) emits it once.
+        #expect(chunker.ingest(accumulatedText: "Hello there. How are") == ["Hello there."])
+        // Re-ingesting the same prefix doesn't re-emit the already-spoken sentence.
+        #expect(chunker.ingest(accumulatedText: "Hello there. How are you").isEmpty)
+        #expect(chunker.ingest(accumulatedText: "Hello there. How are you? Great") == ["How are you?"])
+    }
+
+    @Test func chunkerHandlesMultipleSentencesInOneIngest() async throws {
+        var chunker = SpeechSentenceChunker()
+        let sentences = chunker.ingest(accumulatedText: "One. Two! Three? four")
+        #expect(sentences == ["One.", "Two!", "Three?"])
+    }
+
+    @Test func chunkerNeverSpeaksThePointTag() async throws {
+        var chunker = SpeechSentenceChunker()
+        // The point tag arrives at the very end; it must never be emitted or spoken.
+        let sentences = chunker.ingest(accumulatedText: "Click the save button. [POINT:640,360:save button]")
+        #expect(sentences == ["Click the save button."])
+
+        let remaining = chunker.flushRemaining(accumulatedText: "Click the save button. [POINT:640,360:save button]")
+        #expect(remaining == nil)
+    }
+
+    @Test func chunkerFlushesTrailingSentenceWithoutPunctuation() async throws {
+        var chunker = SpeechSentenceChunker()
+        _ = chunker.ingest(accumulatedText: "First sentence. Second unfinished")
+        let remaining = chunker.flushRemaining(accumulatedText: "First sentence. Second unfinished [POINT:none]")
+        #expect(remaining == "Second unfinished")
+    }
+
+    @Test func chunkerDoesNotSplitOnDecimalPoints() async throws {
+        var chunker = SpeechSentenceChunker()
+        // "3.14" must not be split; only the real sentence end is a boundary.
+        let sentences = chunker.ingest(accumulatedText: "Pi is about 3.14 today. Next")
+        #expect(sentences == ["Pi is about 3.14 today."])
+    }
+
+    @Test func chunkerWithOnlyAPointTagEmitsNothing() async throws {
+        var chunker = SpeechSentenceChunker()
+        #expect(chunker.ingest(accumulatedText: "[POINT:none]").isEmpty)
+        #expect(chunker.flushRemaining(accumulatedText: "[POINT:none]") == nil)
     }
 
     @Test func endpointBaseURLNormalizesTrailingSlashAndSurroundingWhitespace() async throws {

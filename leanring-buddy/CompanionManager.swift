@@ -77,9 +77,17 @@ final class CompanionManager: ObservableObject {
         return ClaudeAPI(proxyURL: "\(Self.endpointBaseURL)/chat", model: selectedModel)
     }()
 
-    private lazy var elevenLabsTTSClient: ElevenLabsTTSClient = {
-        return ElevenLabsTTSClient(proxyURL: "\(Self.endpointBaseURL)/tts")
+    /// Sentence-streaming Speech player. Sends each sentence of the answer to the
+    /// Endpoint Contract `/tts` route (answered by whichever Speech Provider the
+    /// Sidecar has configured - local Kokoro or cloud ElevenLabs) and plays them in
+    /// order while later sentences are still being synthesized.
+    private lazy var speechStreamPlayer: SpeechStreamPlayer = {
+        return SpeechStreamPlayer(proxyURL: "\(Self.endpointBaseURL)/tts")
     }()
+
+    /// Splits the streaming Reasoning output into complete sentences to feed the
+    /// Speech player. Reset at the start of each response.
+    private var speechSentenceChunker = SpeechSentenceChunker()
 
     /// Conversation history so Claude remembers prior exchanges within a session.
     /// Each entry is the user's transcript and Claude's response.
@@ -146,6 +154,26 @@ final class CompanionManager: ObservableObject {
     /// keys through its environment at spawn, so a key change needs a Sidecar
     /// restart to take effect; the app delegate wires this to a Sidecar restart.
     var onCloudCredentialsChanged: (() -> Void)?
+
+    /// The Sidecar's last-reported per-Capability readiness (`GET /status`), so
+    /// Settings can show "not ready" for a selected Provider whose Runtime isn't
+    /// available yet (e.g. local Kokoro before its voice model is installed).
+    @Published private(set) var sidecarStatus: SnappySidecarStatus?
+
+    /// Fetches the Sidecar's readiness so the UI can reflect it. Best-effort: a
+    /// failure (Sidecar still starting, remote endpoint) just leaves the last
+    /// known status in place rather than surfacing an error.
+    func refreshSidecarStatus() async {
+        guard let statusURL = URL(string: "\(Self.endpointBaseURL)/status") else { return }
+        do {
+            let (data, response) = try await URLSession.shared.data(from: statusURL)
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else { return }
+            sidecarStatus = try JSONDecoder().decode(SnappySidecarStatus.self, from: data)
+        } catch {
+            // Leave the previous status untouched; readiness is advisory.
+        }
+    }
 
     /// Whether a Provider kind can be selected for a Capability given the keys
     /// currently present. Settings uses this to grey out unavailable options.
@@ -593,7 +621,7 @@ final class CompanionManager: ObservableObject {
 
             // Cancel any in-progress response and TTS from a previous utterance
             currentResponseTask?.cancel()
-            elevenLabsTTSClient.stopPlayback()
+            speechStreamPlayer.stop()
             clearDetectedElementLocation()
 
             // Dismiss the onboarding prompt if it's showing
@@ -685,10 +713,18 @@ final class CompanionManager: ObservableObject {
     /// the buddy to fly to that element on screen.
     private func sendTranscriptToClaudeWithScreenshot(transcript: String) {
         currentResponseTask?.cancel()
-        elevenLabsTTSClient.stopPlayback()
+        speechStreamPlayer.stop()
+
+        // Fresh sentence-streaming state for this response.
+        speechSentenceChunker = SpeechSentenceChunker()
+        speechStreamPlayer.reset()
+        // First audio starting is what flips the UI from spinner to "responding".
+        speechStreamPlayer.onFirstAudioStarted = { [weak self] in
+            self?.voiceState = .responding
+        }
 
         currentResponseTask = Task {
-            // Stay in processing (spinner) state — no streaming text displayed
+            // Stay in processing (spinner) state until the first sentence's audio plays.
             voiceState = .processing
 
             do {
@@ -715,12 +751,24 @@ final class CompanionManager: ObservableObject {
                     systemPrompt: Self.companionVoiceResponseSystemPrompt,
                     conversationHistory: historyForAPI,
                     userPrompt: transcript,
-                    onTextChunk: { _ in
-                        // No streaming text display — spinner stays until TTS plays
+                    onTextChunk: { [weak self] accumulatedText in
+                        // Sentence-stream: as each sentence completes, synthesize and
+                        // play it while the rest of the answer is still generating.
+                        guard let self else { return }
+                        for sentence in self.speechSentenceChunker.ingest(accumulatedText: accumulatedText) {
+                            self.speechStreamPlayer.enqueue(sentence)
+                        }
                     }
                 )
 
                 guard !Task.isCancelled else { return }
+
+                // Speak any trailing text after the last complete sentence (the point
+                // tag is dropped), then signal the player no more sentences follow.
+                if let remainingSpokenText = speechSentenceChunker.flushRemaining(accumulatedText: fullResponseText) {
+                    speechStreamPlayer.enqueue(remainingSpokenText)
+                }
+                speechStreamPlayer.finish()
 
                 // Parse the [POINT:...] tag from Claude's response
                 let parseResult = Self.parsePointingCoordinates(from: fullResponseText)
@@ -797,17 +845,18 @@ final class CompanionManager: ObservableObject {
 
                 ClickyAnalytics.trackAIResponseReceived(response: spokenText)
 
-                // Play the response via TTS. Keep the spinner (processing state)
-                // until the audio actually starts playing, then switch to responding.
+                // The answer was sentence-streamed to the Speech player as it was
+                // generated (voiceState flips to .responding when the first clip
+                // plays). Wait for playback to drain so the UI only returns to idle
+                // once the audio is done.
                 if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    do {
-                        try await elevenLabsTTSClient.speakText(spokenText)
-                        // speakText returns after player.play() — audio is now playing
-                        voiceState = .responding
-                    } catch {
-                        ClickyAnalytics.trackTTSError(error: error.localizedDescription)
-                        print("⚠️ ElevenLabs TTS error: \(error)")
-                        speakCreditsErrorFallback()
+                    await waitForSpeechPlaybackToFinish()
+                    // If nothing was ever heard (e.g. the Speech Provider wasn't
+                    // ready and every clip failed), still deliver the answer using
+                    // the macOS system voice so the user isn't left in silence.
+                    if !speechStreamPlayer.didPlayAnyAudio {
+                        ClickyAnalytics.trackTTSError(error: "no audio played")
+                        speakWithSystemVoice(spokenText)
                     }
                 }
             } catch is CancellationError {
@@ -815,13 +864,23 @@ final class CompanionManager: ObservableObject {
             } catch {
                 ClickyAnalytics.trackResponseError(error: error.localizedDescription)
                 print("⚠️ Companion response error: \(error)")
-                speakCreditsErrorFallback()
+                speakWithSystemVoice("Sorry, something went wrong answering that. Please try again.")
             }
 
             if !Task.isCancelled {
                 voiceState = .idle
                 scheduleTransientHideIfNeeded()
             }
+        }
+    }
+
+    /// Suspends until the sentence-streaming Speech player has finished playing all
+    /// queued audio (or is interrupted), so the response flow only completes once
+    /// the user has actually heard the whole answer.
+    private func waitForSpeechPlaybackToFinish() async {
+        while speechStreamPlayer.isPlaying {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if Task.isCancelled { return }
         }
     }
 
@@ -835,7 +894,7 @@ final class CompanionManager: ObservableObject {
         transientHideTask?.cancel()
         transientHideTask = Task {
             // Wait for TTS audio to finish playing
-            while elevenLabsTTSClient.isPlaying {
+            while speechStreamPlayer.isPlaying {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled else { return }
             }
@@ -855,13 +914,22 @@ final class CompanionManager: ObservableObject {
         }
     }
 
-    /// Speaks a hardcoded error message using macOS system TTS when API
-    /// credits run out. Uses NSSpeechSynthesizer so it works even when
-    /// ElevenLabs is down.
-    private func speakCreditsErrorFallback() {
-        let utterance = "I'm all out of credits. Please DM Farza and tell him to bring me back to life."
+    /// The macOS system-voice synthesizer used as a last resort when the Speech
+    /// Provider produced no audio (e.g. the local voice model isn't ready, or a
+    /// cloud TTS call failed). Held so playback isn't cut off by deallocation.
+    private var systemVoiceSynthesizer: NSSpeechSynthesizer?
+
+    /// Speaks `text` with the macOS system voice so the user still hears the answer
+    /// even when the selected Speech Provider couldn't produce audio. Provider-
+    /// agnostic: it makes no assumption about *why* the Provider failed (out of
+    /// cloud credits, local model not installed, network), so the message is never
+    /// misleading.
+    private func speakWithSystemVoice(_ text: String) {
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty else { return }
         let synthesizer = NSSpeechSynthesizer()
-        synthesizer.startSpeaking(utterance)
+        systemVoiceSynthesizer = synthesizer
+        synthesizer.startSpeaking(trimmedText)
         voiceState = .responding
     }
 

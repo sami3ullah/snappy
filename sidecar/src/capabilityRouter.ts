@@ -78,14 +78,21 @@ export class RoutingConfigStore {
 }
 
 /**
- * Builds the Endpoint Contract handlers the HTTP server serves, dispatching each
- * route to the Provider the current config selects. `getRoutingConfig` is read
- * on every request so routing tracks config changes without rebuilding handlers.
+ * The three route handlers the router produces. `/status` is composed in
+ * separately (it reports readiness, not routing), so the full
+ * `EndpointContractHandlers` is assembled by the entry point.
+ */
+export type RouteHandlers = Omit<EndpointContractHandlers, "reportStatus">;
+
+/**
+ * Builds the route handlers the HTTP server serves, dispatching each route to the
+ * Provider the current config selects. `getRoutingConfig` is read on every
+ * request so routing tracks config changes without rebuilding handlers.
  */
 export function createRoutingHandlers(options: {
   getRoutingConfig: () => SnappyRoutingConfig;
   providers: ProviderRegistry;
-}): EndpointContractHandlers {
+}): RouteHandlers {
   const { getRoutingConfig, providers } = options;
 
   return {

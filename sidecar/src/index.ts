@@ -18,14 +18,17 @@ import path from "node:path";
 
 import { readConfigFromEnvironment } from "./config.js";
 import { createCloudProviders } from "./providers/cloudProviders.js";
+import { createLocalSpeechProvider } from "./providers/localSpeechProvider.js";
+import { createDeferredKokoroSpeechEngine } from "./runtimes/kokoroSpeechEngine.js";
 import {
   createRoutingHandlers,
   RoutingConfigStore,
   type ProviderRegistry,
 } from "./capabilityRouter.js";
 import { loadRoutingConfig, type LocalRuntimeId } from "./snappyConfig.js";
+import { createStatusReporter } from "./statusReporter.js";
 import { startParentDeathWatchdog } from "./parentWatchdog.js";
-import { createSidecarServer } from "./server.js";
+import { createSidecarServer, type EndpointContractHandlers } from "./server.js";
 
 /** Reads a config file synchronously as UTF-8 text, for the routing config loader. */
 function readFileText(filePath: string): string {
@@ -40,19 +43,32 @@ function main(): void {
   const initialRoutingConfig = loadRoutingConfig(config.configFilePath, readFileText);
   const routingConfigStore = new RoutingConfigStore(initialRoutingConfig, config.configFilePath, readFileText);
 
-  // Only the cloud Providers are wired in the cloud-green baseline. Local
-  // Providers register under the `local` key of each Capability in later slices.
+  // The local Speech Runtime (Kokoro). This slice ships the deferred (not-ready)
+  // engine; Provisioning (issue 06) swaps in the real onnxruntime-node engine.
+  const kokoroSpeechEngine = createDeferredKokoroSpeechEngine();
+
+  // Cloud Providers plus the one local Provider wired so far (Speech / Kokoro).
+  // Later slices register local Reasoning and Transcription under the `local` key.
   const cloudProviders = createCloudProviders(config, globalThis.fetch);
   const providers: ProviderRegistry = {
     reasoning: { cloud: cloudProviders.handleChat },
     transcription: { cloud: cloudProviders.handleTranscribeToken },
-    speech: { cloud: cloudProviders.handleTextToSpeech },
+    speech: {
+      cloud: cloudProviders.handleTextToSpeech,
+      local: createLocalSpeechProvider(kokoroSpeechEngine),
+    },
   };
 
-  const handlers = createRoutingHandlers({
+  const routeHandlers = createRoutingHandlers({
     getRoutingConfig: () => routingConfigStore.current(),
     providers,
   });
+  const reportStatus = createStatusReporter({
+    getRoutingConfig: () => routingConfigStore.current(),
+    config,
+    kokoroSpeechEngine,
+  });
+  const handlers: EndpointContractHandlers = { ...routeHandlers, reportStatus };
   const server = createSidecarServer(handlers);
 
   server.listen(config.port, "127.0.0.1", () => {

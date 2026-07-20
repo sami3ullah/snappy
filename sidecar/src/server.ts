@@ -15,6 +15,8 @@ export interface EndpointContractHandlers {
   handleTextToSpeech(requestBody: string): Promise<Response>;
   /** `POST /transcribe-token` - a short-lived cloud Transcription token. */
   handleTranscribeToken(): Promise<Response>;
+  /** `GET /status` - per-Capability ready/not-ready state for the Shell's UI. */
+  reportStatus(): Promise<Response>;
 }
 
 /**
@@ -44,7 +46,18 @@ async function handleRequest(
 ): Promise<void> {
   const requestPath = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
 
-  // Every Endpoint Contract route is POST, matching clicky's Worker.
+  // `/status` is a read-only GET the Shell polls for per-Capability readiness.
+  if (requestPath === "/status") {
+    if (request.method !== "GET") {
+      response.writeHead(405, { "content-type": "text/plain" });
+      response.end("Method not allowed");
+      return;
+    }
+    await writeWebResponse(await handlers.reportStatus(), response);
+    return;
+  }
+
+  // The three Endpoint Contract routes are POST, matching clicky's Worker.
   if (request.method !== "POST") {
     response.writeHead(405, { "content-type": "text/plain" });
     response.end("Method not allowed");
