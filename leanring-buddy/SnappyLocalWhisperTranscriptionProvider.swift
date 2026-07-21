@@ -74,6 +74,35 @@ private final class SnappyLocalWhisperTranscriptionSession: BuddyStreamingTransc
 
     private static let targetSampleRate = 16_000
 
+    /// A clip shorter than this almost always makes whisper hallucinate a stock phrase
+    /// rather than transcribe, so it is dropped instead of sent. Kept small so genuine
+    /// short commands ("undo", "yes") still go through.
+    private static let minimumTranscribableDurationSeconds: Double = 0.25
+
+    /// Root-mean-square level (on the raw int16 sample scale, 0...32767) below which the
+    /// clip is treated as silence. Deliberately low so quiet speech is not discarded -
+    /// it only catches a genuinely dead/near-zero signal.
+    private static let minimumTranscribableAudioLevel: Double = 12.0
+
+    /// The RMS amplitude of 16-bit mono PCM audio, used to distinguish real speech from
+    /// a silent capture. Reads the bytes as little-endian `Int16` samples.
+    private static func rootMeanSquareLevel(ofPCM16MonoAudio pcm16AudioData: Data) -> Double {
+        let sampleCount = pcm16AudioData.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0 else { return 0 }
+
+        let sumOfSquares = pcm16AudioData.withUnsafeBytes { rawBuffer -> Double in
+            let samples = rawBuffer.bindMemory(to: Int16.self)
+            var runningSum = 0.0
+            for sampleIndex in 0..<sampleCount {
+                let sampleValue = Double(Int16(littleEndian: samples[sampleIndex]))
+                runningSum += sampleValue * sampleValue
+            }
+            return runningSum
+        }
+
+        return (sumOfSquares / Double(sampleCount)).squareRoot()
+    }
+
     private let transcribeURL: URL
     private let onTranscriptUpdate: (String) -> Void
     private let onFinalTranscriptReady: (String) -> Void
@@ -133,7 +162,13 @@ private final class SnappyLocalWhisperTranscriptionSession: BuddyStreamingTransc
     }
 
     func cancel() {
-        stateQueue.async {
+        // Capture `self` weakly: `cancel()` is also reached from `deinit`, where a
+        // strong capture in this escaping closure would resurrect a reference to the
+        // object being freed (the "deallocated with non-zero retain count" warning).
+        // When called while alive the block runs normally; during deinit `self` is
+        // already nil, which is fine because the buffered audio is freed anyway.
+        stateQueue.async { [weak self] in
+            guard let self else { return }
             self.isCancelled = true
             self.bufferedPCM16AudioData.removeAll(keepingCapacity: false)
         }
@@ -150,6 +185,26 @@ private final class SnappyLocalWhisperTranscriptionSession: BuddyStreamingTransc
         }
 
         if audioIsEmpty {
+            print("[Local Whisper] captured 0 bytes of audio - nothing to transcribe (mic not capturing, or key released before recording started).")
+            deliverFinalTranscript("")
+            return
+        }
+
+        // whisper hallucinates confident-but-wrong phrases ("hello.", "thank you.")
+        // when handed a clip that is too short or essentially silent. Measure the
+        // captured audio and refuse to send such a clip: returning an empty transcript
+        // makes the Shell quietly do nothing instead of acting on a fabricated command.
+        let capturedDurationSeconds = Double(bufferedPCM16AudioData.count)
+            / Double(MemoryLayout<Int16>.size)
+            / Double(Self.targetSampleRate)
+        let capturedAudioLevel = Self.rootMeanSquareLevel(ofPCM16MonoAudio: bufferedPCM16AudioData)
+        print("[Local Whisper] captured \(String(format: "%.2f", capturedDurationSeconds))s of audio, level \(String(format: "%.1f", capturedAudioLevel)) (rms of int16 samples)")
+
+        let audioIsTooShort = capturedDurationSeconds < Self.minimumTranscribableDurationSeconds
+        let audioIsEffectivelySilent = capturedAudioLevel < Self.minimumTranscribableAudioLevel
+        if audioIsTooShort || audioIsEffectivelySilent {
+            let reason = audioIsTooShort ? "too short" : "effectively silent"
+            print("[Local Whisper] skipping transcription - audio is \(reason); not sending it to whisper to avoid a hallucinated transcript.")
             deliverFinalTranscript("")
             return
         }
@@ -207,6 +262,12 @@ private final class SnappyLocalWhisperTranscriptionSession: BuddyStreamingTransc
     }
 
     deinit {
-        cancel()
+        // Tear down owned resources synchronously. Deliberately does NOT call the
+        // full `cancel()`: that dispatches an escaping closure capturing `self`,
+        // which during deinit would create a dangling reference to the object being
+        // freed. The buffered audio and the cancel flag are released with the object,
+        // so only the in-flight task and the URL session need explicit teardown here.
+        transcriptionUploadTask?.cancel()
+        urlSession.invalidateAndCancel()
     }
 }

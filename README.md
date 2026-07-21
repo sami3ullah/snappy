@@ -1,162 +1,65 @@
-Update: April 27, 2026.
+# Snappy
 
-Hi there! I'm Farza, the guy that made Clicky.
+Hi, I'm **Muhammad Samiullah** ([samidev.me](https://samidev.me)) - Snappy is a macOS menu bar companion I build on.
 
-The existing codebase remains open source. Tinker with it, make it yours, start a company out of it, do whatever you want I don't mind. But, for all the new stuff I'm hacking on, gonna keep it private. To get the latest Clicky, you can go [here](https://www.heyclicky.com/).
+Snappy lives entirely in your status bar (no dock icon, no main window). You hold a hotkey (**Control + Option**) to talk to it; it takes a screenshot of your screen, sends your question to a vision model, and answers back with streamed text and voice. A blue cursor overlay can fly across your monitors to point at the UI elements it references.
 
-I also tweeted about this [here](https://x.com/FarzaTV/status/2043402737828962489).
+It runs **fully local and free by default** - reasoning, transcription, and speech all happen on-device - or you can route any capability to cloud services with your own API keys.
 
-Go crazy with this repo!! It's an MIT license.
+## What makes it different
 
-# Hi, this is Clicky.
-It's an AI teacher that lives as a buddy next to your cursor. It can see your screen, talk to you, and even point at stuff. Kinda like having a real teacher next to you.
+- **Local-first.** On first launch you pick "Run locally and free" or "Use cloud services." Local mode downloads and sets everything up itself - no config, no terminal.
+  - **Reasoning:** Qwen3-VL 8B (4-bit MLX) via LM Studio, driven headlessly.
+  - **Transcription:** whisper.cpp (large-v3-turbo, Metal), batch-on-release.
+  - **Speech:** Kokoro-82M (54 voices) in-process via ONNX Runtime.
+- **Everything is bundled.** The app ships a self-contained local server (the "Sidecar": a Node runtime, the bundled server, native addons, and the whisper binary). LM Studio and the model weights are installed/downloaded automatically during first-run setup.
+- **Cloud is optional.** The same three endpoints (`/chat`, `/tts`, `/transcribe-token`) can route to Claude, ElevenLabs, and AssemblyAI (via a Cloudflare Worker proxy) when you'd rather use cloud APIs. Keys live in the macOS Keychain, never in the app or config.
 
-Download it [here](https://www.clicky.so/) for free.
+## Requirements
 
-Here's the [original tweet](https://x.com/FarzaTV/status/2041314633978659092) that kinda blew up for a demo for more context.
+- macOS 14.2+ (Apple Silicon; ScreenCaptureKit + Metal)
+- Xcode 15+ with a signing team selected (a free Apple ID works)
+- ~8 GB free disk for local models (downloaded on first run)
 
-![Clicky — an ai buddy that lives on your mac](clicky-demo.gif)
-
-This is the open-source version of Clicky for those that want to hack on it, build their own features, or just see how it works under the hood.
-
-## Get started with Claude Code
-
-The fastest way to get this running is with [Claude Code](https://docs.anthropic.com/en/docs/claude-code).
-
-Once you get Claude running, paste this:
-
-```
-Hi Claude.
-
-Clone https://github.com/farzaa/clicky.git into my current directory.
-
-Then read the CLAUDE.md. I want to get Clicky running locally on my Mac.
-
-Help me set up everything — the Cloudflare Worker with my own API keys, the proxy URLs, and getting it building in Xcode. Walk me through it.
-```
-
-That's it. It'll clone the repo, read the docs, and walk you through the whole setup. Once you're running you can just keep talking to it — build features, fix bugs, whatever. Go crazy.
-
-## Manual setup
-
-If you want to do it yourself, here's the deal.
-
-### Prerequisites
-
-- macOS 14.2+ (for ScreenCaptureKit)
-- Xcode 15+
-- Node.js 18+ (for the Cloudflare Worker)
-- A [Cloudflare](https://cloudflare.com) account (free tier works)
-- API keys for: [Anthropic](https://console.anthropic.com), [AssemblyAI](https://www.assemblyai.com), [ElevenLabs](https://elevenlabs.io)
-
-### 1. Set up the Cloudflare Worker
-
-The Worker is a tiny proxy that holds your API keys. The app talks to the Worker, the Worker talks to the APIs. This way your keys never ship in the app binary.
-
-```bash
-cd worker
-npm install
-```
-
-Now add your secrets. Wrangler will prompt you to paste each one:
-
-```bash
-npx wrangler secret put ANTHROPIC_API_KEY
-npx wrangler secret put ASSEMBLYAI_API_KEY
-npx wrangler secret put ELEVENLABS_API_KEY
-```
-
-For the ElevenLabs voice ID, open `wrangler.toml` and set it there (it's not sensitive):
-
-```toml
-[vars]
-ELEVENLABS_VOICE_ID = "your-voice-id-here"
-```
-
-Deploy it:
-
-```bash
-npx wrangler deploy
-```
-
-It'll give you a URL like `https://your-worker-name.your-subdomain.workers.dev`. Copy that.
-
-### 2. Run the Worker locally (for development)
-
-If you want to test changes to the Worker without deploying:
-
-```bash
-cd worker
-npx wrangler dev
-```
-
-This starts a local server (usually `http://localhost:8787`) that behaves exactly like the deployed Worker. You'll need to create a `.dev.vars` file in the `worker/` directory with your keys:
-
-```
-ANTHROPIC_API_KEY=sk-ant-...
-ASSEMBLYAI_API_KEY=...
-ELEVENLABS_API_KEY=...
-ELEVENLABS_VOICE_ID=...
-```
-
-Then update the proxy URLs in the Swift code to point to `http://localhost:8787` instead of the deployed Worker URL while developing. Grep for `clicky-proxy` to find them all.
-
-### 3. Update the proxy URLs in the app
-
-The app has the Worker URL hardcoded in a few places. Search for `your-worker-name.your-subdomain.workers.dev` and replace it with your Worker URL:
-
-```bash
-grep -r "clicky-proxy" leanring-buddy/
-```
-
-You'll find it in:
-- `CompanionManager.swift` — Claude chat + ElevenLabs TTS
-- `AssemblyAIStreamingTranscriptionProvider.swift` — AssemblyAI token endpoint
-
-### 4. Open in Xcode and run
+## Build & run
 
 ```bash
 open leanring-buddy.xcodeproj
 ```
 
-In Xcode:
-1. Select the `leanring-buddy` scheme (yes, the typo is intentional, long story)
-2. Set your signing team under Signing & Capabilities
-3. Hit **Cmd + R** to build and run
+In Xcode: select the **leanring-buddy** scheme, set your Team under **Signing & Capabilities** (needed so macOS permission grants persist across builds), then **Cmd + R**.
 
-The app will appear in your menu bar (not the dock). Click the icon to open the panel, grant the permissions it asks for, and you're good.
+The app appears in the **menu bar** (not the dock). Click the icon, choose **"Run locally and free"** on first launch, and let it set itself up. Then hold **Control + Option** to talk to it.
 
-### Permissions the app needs
+> The Sidecar (local server) is bundled into the app automatically at build time, so a normal build is fully self-contained - nothing to install separately.
 
-- **Microphone** — for push-to-talk voice capture
-- **Accessibility** — for the global keyboard shortcut (Control + Option)
-- **Screen Recording** — for taking screenshots when you use the hotkey
-- **Screen Content** — for ScreenCaptureKit access
+### Permissions
+
+Grant these when asked (System Settings → Privacy & Security):
+
+- **Microphone** - push-to-talk voice capture
+- **Accessibility** - the global Control + Option shortcut
+- **Screen Recording** - screenshots when you use the hotkey
+- **Screen Content** - ScreenCaptureKit access
 
 ## Architecture
 
-If you want the full technical breakdown, read `CLAUDE.md`. But here's the short version:
+The full technical breakdown lives in `AGENTS.md`. The short version:
 
-**Menu bar app** (no dock icon) with two `NSPanel` windows — one for the control panel dropdown, one for the full-screen transparent cursor overlay. Push-to-talk streams audio over a websocket to AssemblyAI, sends the transcript + screenshot to Claude via streaming SSE, and plays the response through ElevenLabs TTS. Claude can embed `[POINT:x,y:label:screenN]` tags in its responses to make the cursor fly to specific UI elements across multiple monitors. All three APIs are proxied through a Cloudflare Worker.
+A SwiftUI **menu bar app** (the "Shell") owns two `NSPanel` windows - the control panel and a full-screen transparent cursor overlay. On launch it spawns a local **Sidecar** (Node/TypeScript, `sidecar/`) that answers a small HTTP contract and routes each request to the configured provider (local runtime or cloud). Push-to-talk records audio, transcribes it, sends the transcript + screenshot to the reasoning model over streaming SSE, and plays the response as sentence-streamed speech. The model can embed `[POINT:x,y:label:screenN]` tags to make the cursor point at specific UI elements across monitors.
 
 ## Project structure
 
 ```
-leanring-buddy/          # Swift source (yes, the typo stays)
-  CompanionManager.swift    # Central state machine
-  CompanionPanelView.swift  # Menu bar panel UI
-  ClaudeAPI.swift           # Claude streaming client
-  ElevenLabsTTSClient.swift # Text-to-speech playback
-  OverlayWindow.swift       # Blue cursor overlay
-  AssemblyAI*.swift         # Real-time transcription
-  BuddyDictation*.swift     # Push-to-talk pipeline
-worker/                  # Cloudflare Worker proxy
-  src/index.ts              # Three routes: /chat, /tts, /transcribe-token
-CLAUDE.md                # Full architecture doc (agents read this)
+leanring-buddy/       # Swift source — the menu bar Shell (UI, capture, overlay, Sidecar lifecycle)
+sidecar/              # Local Node/TypeScript server: routing, providers, runtimes, provisioning
+worker/               # Optional Cloudflare Worker proxy for the cloud path
+scripts/              # Packaging + build phases (embed the Sidecar, build whisper-server, release)
+AGENTS.md             # Full architecture doc
 ```
 
-## Contributing
+## License
 
-PRs welcome. If you're using Claude Code, it already knows the codebase — just tell it what you want to build and point it at `CLAUDE.md`.
+MIT. This project builds on the open-source [clicky](https://github.com/farzaa/clicky) by Farza Majeed - Snappy reworks it into a local-first, self-provisioning app.
 
-Got feedback? DM me on X [@farzatv](https://x.com/farzatv).
+Got feedback? Reach me at [samidev.me](https://samidev.me).

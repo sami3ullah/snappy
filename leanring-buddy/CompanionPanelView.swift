@@ -88,7 +88,7 @@ struct CompanionPanelView: View {
                     Spacer()
                         .frame(height: 16)
 
-                    dmFarzaButton
+                    dmSamiButton
                         .padding(.horizontal, 16)
                 }
             }
@@ -206,7 +206,7 @@ struct CompanionPanelView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Hi, I'm Farza. This is Clicky.")
+                Text("Hi, I'm Sami. This is Snappy.")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundColor(DS.Colors.textSecondary)
 
@@ -686,11 +686,11 @@ struct CompanionPanelView: View {
         .pointerCursor()
     }
 
-    // MARK: - DM Farza Button
+    // MARK: - DM Sami Button
 
-    private var dmFarzaButton: some View {
+    private var dmSamiButton: some View {
         Button(action: {
-            if let url = URL(string: "https://x.com/farzatv") {
+            if let url = URL(string: "https://samidev.me") {
                 NSWorkspace.shared.open(url)
             }
         }) {
