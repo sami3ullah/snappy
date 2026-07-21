@@ -43,6 +43,11 @@ DMG_OUTPUT_DIR="${BUILD_DIR}/dmg"
 RELEASES_DIR="${PROJECT_DIR}/releases"  # where generate_appcast reads DMGs from
 DMG_BACKGROUND="${PROJECT_DIR}/dmg-background.png"
 
+# Self-contained Sidecar payload bundled into the .app (issue 10): the bundled
+# Sidecar, the Node runtime, native addons, and the whisper-server binary.
+SIDECAR_PAYLOAD_DIR="${BUILD_DIR}/sidecar-payload"
+APP_ENTITLEMENTS="${PROJECT_DIR}/leanring-buddy/leanring-buddy.entitlements"
+
 GITHUB_REPO="julianjear/makesomething-mac-app"
 
 # Sparkle tools (auto-discovered from Xcode's SPM cache)
@@ -143,6 +148,17 @@ rm -rf "${BUILD_DIR}"
 rm -f "${RELEASES_DIR}"/rw.*.dmg "${RELEASES_DIR}/${DMG_FILENAME}"
 mkdir -p "${BUILD_DIR}" "${EXPORT_DIR}" "${DMG_OUTPUT_DIR}" "${RELEASES_DIR}"
 
+# ── Step 1b: Build the self-contained Sidecar payload ────────────────────────
+# Produces the bundled Sidecar + Node runtime + native addons (and, when
+# SNAPPY_WHISPER_SERVER_SRC is set, the whisper-server binary). This is injected
+# into the exported .app after signing and then deep-re-signed (Step 3b), so
+# everything Snappy ships is notarized. LM Studio and model weights are NOT here -
+# they are fetched during first-run Provisioning (ADR-0009, ADR-0010).
+
+echo "🧩 Building Sidecar payload..."
+"${PROJECT_DIR}/sidecar/scripts/build-sidecar-payload.sh" "${SIDECAR_PAYLOAD_DIR}"
+echo "✅ Sidecar payload built"
+
 # ── Step 2: Archive ──────────────────────────────────────────────────────────
 
 echo "📦 Archiving..."
@@ -155,7 +171,11 @@ xcodebuild archive \
 
 echo "✅ Archive created"
 
-# ── Step 3: Export (signed + notarized) ──────────────────────────────────────
+# ── Step 3: Export (Developer ID signed) ─────────────────────────────────────
+# The export signs the .app with Developer ID but does NOT notarize it (the
+# export-options plist below uses destination "export", not "upload"). That is
+# what makes Step 3b's post-export payload injection safe: notarization happens
+# once, on the finished DMG (Step 5), after the payload is in and re-signed.
 
 # Create an export options plist for Developer ID distribution.
 # This tells xcodebuild to sign with your Developer ID certificate
@@ -174,14 +194,62 @@ cat > "${EXPORT_OPTIONS}" << 'PLIST'
 </plist>
 PLIST
 
-echo "📤 Exporting (signing + notarizing — this may take a few minutes)..."
+echo "📤 Exporting (Developer ID signing - this may take a few minutes)..."
 xcodebuild -exportArchive \
     -archivePath "${ARCHIVE_PATH}" \
     -exportPath "${EXPORT_DIR}" \
     -exportOptionsPlist "${EXPORT_OPTIONS}" \
     2>&1 | tail -5
 
-echo "✅ Export complete (signed + notarized)"
+echo "✅ Export complete (Developer ID signed; notarized later as the DMG)"
+
+# ── Step 3b: Inject the Sidecar payload and deep re-sign ─────────────────────
+# xcodebuild signed the .app during export, but the Sidecar payload is injected
+# afterwards, so we sign the nested binaries first (inside-out) and then re-seal
+# the app bundle. Every nested Mach-O (the Node runtime, whisper-server, and the
+# native .node/.dylib addons) and the app get the hardened runtime (--options
+# runtime), a secure timestamp, and our entitlements, which is what notarization
+# requires. The DMG is notarized as a whole in Step 5.
+
+APP_PATH="${EXPORT_DIR}/${APP_NAME}.app"
+RESOURCES_SIDECAR_DIR="${APP_PATH}/Contents/Resources/Sidecar"
+
+echo "🧩 Injecting Sidecar payload into ${APP_NAME}.app..."
+rm -rf "${RESOURCES_SIDECAR_DIR}"
+mkdir -p "${RESOURCES_SIDECAR_DIR}"
+cp -R "${SIDECAR_PAYLOAD_DIR}/." "${RESOURCES_SIDECAR_DIR}/"
+
+# Resolve the Developer ID Application identity xcodebuild used, unless one is
+# provided explicitly via SIGN_IDENTITY.
+if [ -z "${SIGN_IDENTITY:-}" ]; then
+    SIGN_IDENTITY=$(security find-identity -v -p codesigning \
+        | grep 'Developer ID Application' | head -1 | sed -E 's/.*"(.*)".*/\1/')
+fi
+if [ -z "${SIGN_IDENTITY:-}" ]; then
+    echo "❌ No 'Developer ID Application' signing identity found (set SIGN_IDENTITY)."
+    exit 1
+fi
+echo "🔏 Re-signing injected payload with: ${SIGN_IDENTITY}"
+
+# Sign every nested Mach-O executable/library inside-out first. The Node runtime,
+# whisper-server, and the native addons must each carry the hardened runtime +
+# entitlements before the enclosing bundle is sealed.
+find "${RESOURCES_SIDECAR_DIR}" -type f \
+    \( -name 'node' -o -name 'whisper-server' -o -name '*.node' -o -name '*.dylib' \) \
+    -print0 | while IFS= read -r -d '' nestedMachO; do
+    codesign --force --options runtime --timestamp \
+        --entitlements "${APP_ENTITLEMENTS}" \
+        --sign "${SIGN_IDENTITY}" "${nestedMachO}"
+done
+
+# Re-seal the app bundle itself so its signature covers the injected payload.
+codesign --force --options runtime --timestamp \
+    --entitlements "${APP_ENTITLEMENTS}" \
+    --sign "${SIGN_IDENTITY}" "${APP_PATH}"
+
+# Fail loudly if the re-signed bundle isn't valid before we spend minutes notarizing.
+codesign --verify --deep --strict --verbose=2 "${APP_PATH}"
+echo "✅ Sidecar payload injected and app re-signed"
 
 # ── Step 4: Create DMG ──────────────────────────────────────────────────────
 

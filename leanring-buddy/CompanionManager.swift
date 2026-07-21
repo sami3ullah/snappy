@@ -68,17 +68,26 @@ final class CompanionManager: ObservableObject {
     // Response text is now displayed inline on the cursor overlay via
     // streamingResponseText, so no separate response overlay manager is needed.
 
-    /// Base URL for the Cloudflare Worker proxy. All API requests route
-    /// through this so keys never ship in the app binary.
-    private static let workerBaseURL = "https://your-worker-name.your-subdomain.workers.dev"
+    /// Base URL for the Endpoint Contract. Read from configuration so the Shell
+    /// can point at either the local Sidecar (default) or the deployed cloud
+    /// Worker without any other change. Keys never ship in the app binary.
+    private static var endpointBaseURL: String { SnappyEndpointConfiguration.baseURL }
 
     private lazy var claudeAPI: ClaudeAPI = {
-        return ClaudeAPI(proxyURL: "\(Self.workerBaseURL)/chat", model: selectedModel)
+        return ClaudeAPI(proxyURL: "\(Self.endpointBaseURL)/chat", model: selectedModel)
     }()
 
-    private lazy var elevenLabsTTSClient: ElevenLabsTTSClient = {
-        return ElevenLabsTTSClient(proxyURL: "\(Self.workerBaseURL)/tts")
+    /// Sentence-streaming Speech player. Sends each sentence of the answer to the
+    /// Endpoint Contract `/tts` route (answered by whichever Speech Provider the
+    /// Sidecar has configured - local Kokoro or cloud ElevenLabs) and plays them in
+    /// order while later sentences are still being synthesized.
+    private lazy var speechStreamPlayer: SpeechStreamPlayer = {
+        return SpeechStreamPlayer(proxyURL: "\(Self.endpointBaseURL)/tts")
     }()
+
+    /// Splits the streaming Reasoning output into complete sentences to feed the
+    /// Speech player. Reset at the start of each response.
+    private var speechSentenceChunker = SpeechSentenceChunker()
 
     /// Conversation history so Claude remembers prior exchanges within a session.
     /// Each entry is the user's transcript and Claude's response.
@@ -107,13 +116,293 @@ final class CompanionManager: ObservableObject {
     /// Used by the panel to show accurate status text ("Active" vs "Ready").
     @Published private(set) var isOverlayVisible: Bool = false
 
-    /// The Claude model used for voice responses. Persisted to UserDefaults.
-    @Published var selectedModel: String = UserDefaults.standard.string(forKey: "selectedClaudeModel") ?? "claude-sonnet-4-6"
+    /// The Claude model used for voice responses. Kept in sync with the routing
+    /// configuration's cloud Reasoning Model Slot (the single source of truth) and
+    /// mirrored to UserDefaults for the legacy model picker.
+    @Published var selectedModel: String
 
+    /// Legacy entry point for the panel's quick model picker. The Claude model is
+    /// just the cloud Reasoning Model Slot, so this routes through the single
+    /// `updateSelection` path (which keeps `selectedModel`, `claudeAPI.model`, and
+    /// UserDefaults in sync) rather than writing those mirrors itself.
     func setSelectedModel(_ model: String) {
-        selectedModel = model
-        UserDefaults.standard.set(model, forKey: "selectedClaudeModel")
-        claudeAPI.model = model
+        var reasoningSelection = routingConfiguration.reasoning
+        reasoningSelection.modelSlot = model
+        updateSelection(reasoningSelection, for: .reasoning)
+    }
+
+    // MARK: - Snappy routing configuration (ADR-0008)
+
+    /// Persists the per-Capability Provider / Model Slot / Voice selections to the
+    /// human-readable config file the Sidecar reads. The Sidecar watches that file
+    /// and reconciles routing with no restart (spec: "changing a Setting reconciles
+    /// the running process tree").
+    let snappyConfigurationStore = SnappyConfigurationStore()
+
+    /// Holds the cloud API keys in the macOS Keychain - never in the config file.
+    let snappyKeychainStore = SnappyKeychainStore()
+
+    /// The live routing configuration shown and edited in Settings, loaded from the
+    /// config file (falling back to the cloud-green defaults on first run).
+    @Published private(set) var routingConfiguration: SnappyRoutingConfiguration
+
+    /// Which cloud credentials are currently present, driving credentials-gating in
+    /// Settings (a cloud Provider is unselectable until its key exists).
+    @Published private(set) var presentCloudCredentials: Set<SnappyCloudCredential>
+
+    /// Invoked when a cloud credential is added or removed. The Sidecar receives
+    /// keys through its environment at spawn, so a key change needs a Sidecar
+    /// restart to take effect; the app delegate wires this to a Sidecar restart.
+    var onCloudCredentialsChanged: (() -> Void)?
+
+    /// The Sidecar's last-reported per-Capability readiness (`GET /status`), so
+    /// Settings can show "not ready" for a selected Provider whose Runtime isn't
+    /// available yet (e.g. local Kokoro before its voice model is installed).
+    @Published private(set) var sidecarStatus: SnappySidecarStatus?
+
+    /// Fetches the Sidecar's readiness so the UI can reflect it. Best-effort: a
+    /// failure (Sidecar still starting, remote endpoint) just leaves the last
+    /// known status in place rather than surfacing an error.
+    func refreshSidecarStatus() async {
+        guard let statusURL = URL(string: "\(Self.endpointBaseURL)/status") else { return }
+        do {
+            let (data, response) = try await URLSession.shared.data(from: statusURL)
+            guard let httpResponse = response as? HTTPURLResponse,
+                  (200...299).contains(httpResponse.statusCode) else { return }
+            sidecarStatus = try JSONDecoder().decode(SnappySidecarStatus.self, from: data)
+        } catch {
+            // Leave the previous status untouched; readiness is advisory.
+        }
+    }
+
+    /// Whether a Provider kind can be selected for a Capability given the keys
+    /// currently present. Settings uses this to grey out unavailable options.
+    func isProviderSelectable(_ providerKind: SnappyProviderKind, for capability: SnappyCapability) -> Bool {
+        SnappyProviderAvailability.isSelectable(providerKind, for: capability, presentCredentials: presentCloudCredentials)
+    }
+
+    /// Applies a Capability's selection: updates the in-memory config, persists it
+    /// to the config file (which reconciles the Sidecar), and keeps the legacy
+    /// Reasoning model picker in sync. Silent when the selection is unchanged.
+    func updateSelection(_ selection: SnappyCapabilitySelection, for capability: SnappyCapability) {
+        let updatedConfiguration = routingConfiguration.setting(selection, for: capability)
+        guard updatedConfiguration != routingConfiguration else { return }
+        routingConfiguration = updatedConfiguration
+        persistRoutingConfiguration()
+
+        // Keep the ClaudeAPI model aligned when cloud Reasoning's Slot changes.
+        if capability == .reasoning, selection.provider == .cloud, claudeAPI.model != selection.modelSlot {
+            claudeAPI.model = selection.modelSlot
+            selectedModel = selection.modelSlot
+            UserDefaults.standard.set(selection.modelSlot, forKey: "selectedClaudeModel")
+        }
+
+        // Switch the Shell's transcription backend to match the routing: on-device
+        // whisper when Transcription is local, cloud/Apple otherwise (ADR-0003).
+        if capability == .transcription {
+            applyTranscriptionProviderForCurrentConfig()
+        }
+    }
+
+    /// Points the dictation manager at the transcription backend the current config
+    /// selects - the on-device whisper path for local, or the cloud/Apple default.
+    /// The whisper path posts recorded clips to the Sidecar's `/transcribe` route.
+    private func applyTranscriptionProviderForCurrentConfig() {
+        let useLocalTranscription = routingConfiguration.transcription.provider == .local
+        let transcriptionProvider = BuddyTranscriptionProviderFactory.makeProvider(
+            useLocalTranscription: useLocalTranscription,
+            endpointBaseURL: Self.endpointBaseURL
+        )
+        buddyDictationManager.setTranscriptionProvider(transcriptionProvider)
+    }
+
+    /// A memory warning to show before applying `proposedConfiguration`, or `nil`
+    /// when the combination fits comfortably. Warns rather than blocks (ADR-0006).
+    func memoryWarning(for proposedConfiguration: SnappyRoutingConfiguration) -> String? {
+        SnappyMemoryBudget.warningMessage(
+            for: proposedConfiguration,
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory
+        )
+    }
+
+    /// Stores (or clears) a cloud credential in the Keychain, refreshes gating, and
+    /// asks the Shell to restart the Sidecar so the new key reaches its environment.
+    func setCloudCredential(_ value: String?, for credential: SnappyCloudCredential) {
+        snappyKeychainStore.setValue(value, for: credential)
+        presentCloudCredentials = snappyKeychainStore.presentCredentials()
+        onCloudCredentialsChanged?()
+    }
+
+    private func persistRoutingConfiguration() {
+        do {
+            try snappyConfigurationStore.save(routingConfiguration)
+        } catch {
+            print("⚠️ Snappy: failed to write routing config: \(error)")
+        }
+    }
+
+    // MARK: - First-run two-tier onboarding (issue 09, ADR-0008)
+
+    /// UserDefaults keys for the persisted onboarding state, named once so a getter
+    /// and its setter can't drift onto different strings.
+    private static let snappyProviderModeDefaultsKey = "snappyProviderMode"
+    private static let hasCompletedLocalProvisioningDefaultsKey = "hasCompletedLocalProvisioning"
+
+    /// The provider mode the user picked on first run. `.unchosen` means the
+    /// jargon-free either/or ("Run locally and free" vs "Use cloud services") hasn't
+    /// been answered yet and should be shown. Persisted so the choice survives
+    /// restarts; the second-tier Settings surface can still change providers afterward.
+    enum SnappyProviderMode: String {
+        case unchosen
+        case local
+        case cloud
+    }
+
+    /// Backed by UserDefaults so first-run onboarding shows once. Publishing it lets
+    /// the panel switch between the onboarding surface and the normal controls.
+    @Published private(set) var snappyProviderMode: SnappyProviderMode =
+        SnappyProviderMode(rawValue: UserDefaults.standard.string(forKey: CompanionManager.snappyProviderModeDefaultsKey) ?? "") ?? .unchosen
+
+    /// Whether local model Provisioning has ever finished successfully. Persisted so
+    /// a returning local-mode user isn't sent back through onboarding's download
+    /// step; the in-memory `provisioningStatus` resets to `.idle` each launch, while
+    /// the weights stay on disk. This flag gates only whether the *onboarding UI* is
+    /// shown - actual usability is still gated at the request level by the Sidecar's
+    /// per-Provider readiness (`GET /status` → 503 until weights re-verify), so a
+    /// user whose weights were later deleted sees "not ready", never a silent failure.
+    private var hasCompletedLocalProvisioning: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.hasCompletedLocalProvisioningDefaultsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.hasCompletedLocalProvisioningDefaultsKey) }
+    }
+
+    /// The live Provisioning progress driving the onboarding progress bar, polled
+    /// from the Sidecar while a local setup run is in flight.
+    @Published private(set) var provisioningStatus: SnappyProvisioningStatus = .idle
+
+    /// The in-flight polling loop for `GET /provision-status`, cancelled when the run
+    /// reaches a terminal phase or the manager tears down.
+    private var provisioningPollingTask: Task<Void, Never>?
+
+    private var provisioningClient: SnappyProvisioningClient {
+        SnappyProvisioningClient(endpointBaseURL: Self.endpointBaseURL)
+    }
+
+    /// Whether the first-run onboarding is finished, so the panel can show the normal
+    /// controls. Cloud mode is done as soon as it's chosen; local mode is done once
+    /// its weights are provisioned (this session's run, or a previous one).
+    var isSnappyOnboardingComplete: Bool {
+        switch snappyProviderMode {
+        case .unchosen:
+            return false
+        case .cloud:
+            return true
+        case .local:
+            return hasCompletedLocalProvisioning || provisioningStatus.isComplete
+        }
+    }
+
+    /// "Use cloud services": records the cloud choice and finishes onboarding. The
+    /// routing config already defaults to the cloud Providers, and keys are entered
+    /// through the normal cloud-key UI, so this only needs to record the mode.
+    func chooseCloudProviderMode() {
+        setSnappyProviderMode(.cloud)
+    }
+
+    /// "Run locally and free": writes the all-local routing config and kicks off the
+    /// one-click Provisioning of every local Runtime's weights. The app becomes
+    /// usable once Provisioning succeeds (Providers gate on "ready").
+    func chooseLocalProviderMode() {
+        setSnappyProviderMode(.local)
+        applyRoutingConfiguration(.localDefaults)
+        startLocalProvisioning()
+    }
+
+    /// Starts (or retries) the local Provisioning run and begins polling its progress.
+    /// Safe to call again after a failure or cancellation - the Sidecar resumes
+    /// partial downloads and skips already-verified artifacts (ADR-0009).
+    func startLocalProvisioning() {
+        provisioningPollingTask?.cancel()
+        provisioningPollingTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            do {
+                self.provisioningStatus = try await self.provisioningClient.startProvisioning()
+            } catch {
+                print("⚠️ Snappy: failed to start Provisioning: \(error)")
+                return
+            }
+            await self.pollProvisioningStatusUntilTerminal()
+        }
+    }
+
+    /// Cancels the in-flight local Provisioning run. Partial downloads are kept for
+    /// resume, so the user can pick "Set up local mode" again later.
+    func cancelLocalProvisioning() {
+        provisioningPollingTask?.cancel()
+        provisioningPollingTask = nil
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            do {
+                self.provisioningStatus = try await self.provisioningClient.cancelProvisioning()
+            } catch {
+                print("⚠️ Snappy: failed to cancel Provisioning: \(error)")
+            }
+        }
+    }
+
+    /// Polls `GET /provision-status` on a fixed cadence, publishing each snapshot,
+    /// until the run reaches a terminal phase (succeeded / failed / cancelled) or the
+    /// task is cancelled. On success it records the durable completion flag and
+    /// refreshes readiness so the panel reflects the now-ready local Providers.
+    private func pollProvisioningStatusUntilTerminal() async {
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            } catch {
+                return // Task was cancelled while sleeping.
+            }
+            guard !Task.isCancelled else { return }
+
+            let latestStatus: SnappyProvisioningStatus
+            do {
+                latestStatus = try await provisioningClient.fetchProvisioningStatus()
+            } catch {
+                // A transient poll failure (Sidecar briefly busy) shouldn't end the
+                // loop; keep the last snapshot and try again on the next tick.
+                continue
+            }
+            provisioningStatus = latestStatus
+
+            if latestStatus.isComplete {
+                hasCompletedLocalProvisioning = true
+                await refreshSidecarStatus()
+                return
+            }
+            if latestStatus.canRetry {
+                // Failed or cancelled: stop polling and let the UI offer a retry.
+                return
+            }
+        }
+    }
+
+    private func setSnappyProviderMode(_ mode: SnappyProviderMode) {
+        snappyProviderMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.snappyProviderModeDefaultsKey)
+    }
+
+    /// Replaces the entire routing configuration at once (used by first-run local
+    /// setup), persisting it and reconciling the same side effects `updateSelection`
+    /// keeps in sync: the cloud Reasoning model mirror and the transcription backend.
+    private func applyRoutingConfiguration(_ configuration: SnappyRoutingConfiguration) {
+        guard configuration != routingConfiguration else { return }
+        routingConfiguration = configuration
+        persistRoutingConfiguration()
+
+        if configuration.reasoning.provider == .cloud, claudeAPI.model != configuration.reasoning.modelSlot {
+            claudeAPI.model = configuration.reasoning.modelSlot
+            selectedModel = configuration.reasoning.modelSlot
+            UserDefaults.standard.set(configuration.reasoning.modelSlot, forKey: "selectedClaudeModel")
+        }
+        applyTranscriptionProviderForCurrentConfig()
     }
 
     /// User preference for whether the Clicky cursor should be shown.
@@ -170,6 +459,31 @@ final class CompanionManager: ObservableObject {
             request.httpBody = try? JSONSerialization.data(withJSONObject: ["email": trimmedEmail])
             _ = try? await URLSession.shared.data(for: request)
         }
+    }
+
+    init() {
+        // Load the routing config from disk, then migrate any legacy UserDefaults
+        // model choice into it so the Reasoning Model Slot has one source of truth.
+        let onDiskConfiguration = snappyConfigurationStore.load()
+        var effectiveConfiguration = onDiskConfiguration
+        if let migratedReasoningModel = UserDefaults.standard.string(forKey: "selectedClaudeModel"),
+           effectiveConfiguration.reasoning.provider == .cloud,
+           effectiveConfiguration.reasoning.modelSlot != migratedReasoningModel {
+            effectiveConfiguration.reasoning.modelSlot = migratedReasoningModel
+        }
+        routingConfiguration = effectiveConfiguration
+        selectedModel = effectiveConfiguration.reasoning.modelSlot
+        presentCloudCredentials = snappyKeychainStore.presentCredentials()
+
+        // Persist only if the migration actually changed something, so a returning
+        // clicky user's model choice survives without rewriting the file each launch.
+        if effectiveConfiguration != onDiskConfiguration {
+            try? snappyConfigurationStore.save(effectiveConfiguration)
+        }
+
+        // Point the dictation manager at the transcription backend the config
+        // selects (on-device whisper when Transcription is routed local).
+        applyTranscriptionProviderForCurrentConfig()
     }
 
     func start() {
@@ -295,6 +609,8 @@ final class CompanionManager: ObservableObject {
 
         currentResponseTask?.cancel()
         currentResponseTask = nil
+        provisioningPollingTask?.cancel()
+        provisioningPollingTask = nil
         shortcutTransitionCancellable?.cancel()
         voiceStateCancellable?.cancel()
         audioPowerCancellable?.cancel()
@@ -493,7 +809,7 @@ final class CompanionManager: ObservableObject {
 
             // Cancel any in-progress response and TTS from a previous utterance
             currentResponseTask?.cancel()
-            elevenLabsTTSClient.stopPlayback()
+            speechStreamPlayer.stop()
             clearDetectedElementLocation()
 
             // Dismiss the onboarding prompt if it's showing
@@ -585,10 +901,18 @@ final class CompanionManager: ObservableObject {
     /// the buddy to fly to that element on screen.
     private func sendTranscriptToClaudeWithScreenshot(transcript: String) {
         currentResponseTask?.cancel()
-        elevenLabsTTSClient.stopPlayback()
+        speechStreamPlayer.stop()
+
+        // Fresh sentence-streaming state for this response.
+        speechSentenceChunker = SpeechSentenceChunker()
+        speechStreamPlayer.reset()
+        // First audio starting is what flips the UI from spinner to "responding".
+        speechStreamPlayer.onFirstAudioStarted = { [weak self] in
+            self?.voiceState = .responding
+        }
 
         currentResponseTask = Task {
-            // Stay in processing (spinner) state — no streaming text displayed
+            // Stay in processing (spinner) state until the first sentence's audio plays.
             voiceState = .processing
 
             do {
@@ -615,12 +939,24 @@ final class CompanionManager: ObservableObject {
                     systemPrompt: Self.companionVoiceResponseSystemPrompt,
                     conversationHistory: historyForAPI,
                     userPrompt: transcript,
-                    onTextChunk: { _ in
-                        // No streaming text display — spinner stays until TTS plays
+                    onTextChunk: { [weak self] accumulatedText in
+                        // Sentence-stream: as each sentence completes, synthesize and
+                        // play it while the rest of the answer is still generating.
+                        guard let self else { return }
+                        for sentence in self.speechSentenceChunker.ingest(accumulatedText: accumulatedText) {
+                            self.speechStreamPlayer.enqueue(sentence)
+                        }
                     }
                 )
 
                 guard !Task.isCancelled else { return }
+
+                // Speak any trailing text after the last complete sentence (the point
+                // tag is dropped), then signal the player no more sentences follow.
+                if let remainingSpokenText = speechSentenceChunker.flushRemaining(accumulatedText: fullResponseText) {
+                    speechStreamPlayer.enqueue(remainingSpokenText)
+                }
+                speechStreamPlayer.finish()
 
                 // Parse the [POINT:...] tag from Claude's response
                 let parseResult = Self.parsePointingCoordinates(from: fullResponseText)
@@ -697,17 +1033,18 @@ final class CompanionManager: ObservableObject {
 
                 ClickyAnalytics.trackAIResponseReceived(response: spokenText)
 
-                // Play the response via TTS. Keep the spinner (processing state)
-                // until the audio actually starts playing, then switch to responding.
+                // The answer was sentence-streamed to the Speech player as it was
+                // generated (voiceState flips to .responding when the first clip
+                // plays). Wait for playback to drain so the UI only returns to idle
+                // once the audio is done.
                 if !spokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    do {
-                        try await elevenLabsTTSClient.speakText(spokenText)
-                        // speakText returns after player.play() — audio is now playing
-                        voiceState = .responding
-                    } catch {
-                        ClickyAnalytics.trackTTSError(error: error.localizedDescription)
-                        print("⚠️ ElevenLabs TTS error: \(error)")
-                        speakCreditsErrorFallback()
+                    await waitForSpeechPlaybackToFinish()
+                    // If nothing was ever heard (e.g. the Speech Provider wasn't
+                    // ready and every clip failed), still deliver the answer using
+                    // the macOS system voice so the user isn't left in silence.
+                    if !speechStreamPlayer.didPlayAnyAudio {
+                        ClickyAnalytics.trackTTSError(error: "no audio played")
+                        speakWithSystemVoice(spokenText)
                     }
                 }
             } catch is CancellationError {
@@ -715,13 +1052,23 @@ final class CompanionManager: ObservableObject {
             } catch {
                 ClickyAnalytics.trackResponseError(error: error.localizedDescription)
                 print("⚠️ Companion response error: \(error)")
-                speakCreditsErrorFallback()
+                speakWithSystemVoice("Sorry, something went wrong answering that. Please try again.")
             }
 
             if !Task.isCancelled {
                 voiceState = .idle
                 scheduleTransientHideIfNeeded()
             }
+        }
+    }
+
+    /// Suspends until the sentence-streaming Speech player has finished playing all
+    /// queued audio (or is interrupted), so the response flow only completes once
+    /// the user has actually heard the whole answer.
+    private func waitForSpeechPlaybackToFinish() async {
+        while speechStreamPlayer.isPlaying {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if Task.isCancelled { return }
         }
     }
 
@@ -735,7 +1082,7 @@ final class CompanionManager: ObservableObject {
         transientHideTask?.cancel()
         transientHideTask = Task {
             // Wait for TTS audio to finish playing
-            while elevenLabsTTSClient.isPlaying {
+            while speechStreamPlayer.isPlaying {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled else { return }
             }
@@ -755,13 +1102,22 @@ final class CompanionManager: ObservableObject {
         }
     }
 
-    /// Speaks a hardcoded error message using macOS system TTS when API
-    /// credits run out. Uses NSSpeechSynthesizer so it works even when
-    /// ElevenLabs is down.
-    private func speakCreditsErrorFallback() {
-        let utterance = "I'm all out of credits. Please DM Farza and tell him to bring me back to life."
+    /// The macOS system-voice synthesizer used as a last resort when the Speech
+    /// Provider produced no audio (e.g. the local voice model isn't ready, or a
+    /// cloud TTS call failed). Held so playback isn't cut off by deallocation.
+    private var systemVoiceSynthesizer: NSSpeechSynthesizer?
+
+    /// Speaks `text` with the macOS system voice so the user still hears the answer
+    /// even when the selected Speech Provider couldn't produce audio. Provider-
+    /// agnostic: it makes no assumption about *why* the Provider failed (out of
+    /// cloud credits, local model not installed, network), so the message is never
+    /// misleading.
+    private func speakWithSystemVoice(_ text: String) {
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty else { return }
         let synthesizer = NSSpeechSynthesizer()
-        synthesizer.startSpeaking(utterance)
+        systemVoiceSynthesizer = synthesizer
+        synthesizer.startSpeaking(trimmedText)
         voiceState = .responding
     }
 

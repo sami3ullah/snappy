@@ -4,6 +4,18 @@
 <dict>
 	<key>LSUIElement</key>
 	<true/>
+	<!-- Optional override for the Endpoint Contract base URL. When absent, the
+	     Shell defaults to the local Sidecar (http://127.0.0.1:8765). To run the
+	     cloud-green baseline, set this to the deployed Worker URL, e.g.:
+	     <key>SnappyEndpointBaseURL</key>
+	     <string>https://your-worker-name.your-subdomain.workers.dev</string> -->
+
+	<!-- No Sidecar path overrides: the self-contained Sidecar payload (Node runtime,
+	     bundled Sidecar, native addons, whisper-server) is embedded into
+	     Contents/Resources/Sidecar by the "Embed Sidecar payload" build phase, and
+	     the Shell resolves it there. Set SnappySidecar*Path only to point a dev build
+	     at an external checkout. -->
+
 	<key>SUFeedURL</key>
 	<string>https://raw.githubusercontent.com/julianjear/makesomething-mac-app/main/appcast.xml</string>
 	<key>SUPublicEDKey</key>

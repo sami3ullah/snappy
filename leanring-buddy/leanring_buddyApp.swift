@@ -31,6 +31,7 @@ struct leanring_buddyApp: App {
 final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
     private var menuBarPanelManager: MenuBarPanelManager?
     private let companionManager = CompanionManager()
+    private let sidecarProcessManager = SidecarProcessManager()
     private var sparkleUpdaterController: SPUStandardUpdaterController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -41,6 +42,18 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
 
         ClickyAnalytics.configure()
         ClickyAnalytics.trackAppOpened()
+
+        // Bring up the local Sidecar before the companion pipeline that talks to
+        // it. The Shell owns this process tree and tears it down on quit/crash.
+        sidecarProcessManager.start()
+
+        // Changing a cloud API key must reach the Sidecar's environment, which is
+        // only read at spawn - so a credential change restarts the Sidecar.
+        // Provider / Model Slot / Voice changes reconcile via the watched config
+        // file and need no restart.
+        companionManager.onCloudCredentialsChanged = { [weak sidecarProcessManager] in
+            sidecarProcessManager?.restart()
+        }
 
         menuBarPanelManager = MenuBarPanelManager(companionManager: companionManager)
         companionManager.start()
@@ -55,6 +68,8 @@ final class CompanionAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         companionManager.stop()
+        // Tear down the whole Sidecar process tree so no Runtime lingers.
+        sidecarProcessManager.terminate()
     }
 
     /// Registers the app as a login item so it launches automatically on

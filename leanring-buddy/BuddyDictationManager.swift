@@ -262,7 +262,11 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         return AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
     }
 
-    private let transcriptionProvider: any BuddyTranscriptionProvider
+    // Swappable so the Shell can switch to the on-device whisper path when the
+    // user routes Transcription to the local Provider, and back to cloud/Apple
+    // otherwise. Swaps take effect on the next dictation session, so a swap
+    // mid-session is deferred (guarded below).
+    private var transcriptionProvider: any BuddyTranscriptionProvider
     private let audioEngine = AVAudioEngine()
     private var activeTranscriptionSession: (any BuddyStreamingTranscriptionSession)?
     private var activeStartSource: BuddyDictationStartSource?
@@ -289,6 +293,31 @@ final class BuddyDictationManager: NSObject, ObservableObject {
 
     func updateContextualKeyterms(_ contextualKeyterms: [String]) {
         self.contextualKeyterms = contextualKeyterms
+    }
+
+    /// A transcription-backend swap requested while a dictation session was active,
+    /// held so it can be applied once the session ends rather than dropped.
+    private var pendingTranscriptionProvider: (any BuddyTranscriptionProvider)?
+
+    /// Swaps the transcription backend to reflect the current routing config
+    /// (e.g. on-device whisper when Transcription is routed local). A swap
+    /// requested mid-session can't disrupt the in-flight transcript, so it is
+    /// remembered and applied when the session ends (`resetSessionState`), never
+    /// silently dropped.
+    func setTranscriptionProvider(_ provider: any BuddyTranscriptionProvider) {
+        guard activeTranscriptionSession == nil else {
+            pendingTranscriptionProvider = provider
+            print("🎙️ Transcription: provider swap to \(provider.displayName) deferred until the session ends")
+            return
+        }
+        applyTranscriptionProvider(provider)
+    }
+
+    private func applyTranscriptionProvider(_ provider: any BuddyTranscriptionProvider) {
+        pendingTranscriptionProvider = nil
+        transcriptionProvider = provider
+        transcriptionProviderDisplayName = provider.displayName
+        print("🎙️ Transcription: switched to \(provider.displayName)")
     }
 
     func startPersistentDictationFromMicrophoneButton(
@@ -635,6 +664,12 @@ final class BuddyDictationManager: NSObject, ObservableObject {
         latestRecognizedText = ""
         shouldAutomaticallySubmitFinalDraft = false
         hasFinishedCurrentDictationSession = false
+
+        // The session has ended, so a transcription-backend swap requested during
+        // it can now be applied for the next session.
+        if let pendingTranscriptionProvider {
+            applyTranscriptionProvider(pendingTranscriptionProvider)
+        }
         isPreparingToRecord = false
         isRecordingFromMicrophoneButton = false
         isRecordingFromKeyboardShortcut = false

@@ -67,6 +67,18 @@ enum CompanionScreenCaptureUtility {
             return false
         }
 
+        // Log which screen the cursor is detected on so multi-monitor context can be
+        // verified against what the AI is actually told is the "primary focus" screen.
+        let cursorScreenIndex = sortedDisplays.firstIndex { display in
+            let frame = nsScreenByDisplayID[display.displayID]?.frame ?? display.frame
+            return frame.contains(mouseLocation)
+        }
+        if let cursorScreenIndex {
+            print("🖥️ Screen capture: cursor at \(mouseLocation), on screen \(cursorScreenIndex + 1) of \(sortedDisplays.count) (this is sent to the AI as primary focus).")
+        } else {
+            print("🖥️ Screen capture: cursor at \(mouseLocation) is not inside any display frame - no screen flagged as primary focus. Defaulting to screen 1.")
+        }
+
         var capturedScreens: [CompanionScreenCapture] = []
 
         for (displayIndex, display) in sortedDisplays.enumerated() {
