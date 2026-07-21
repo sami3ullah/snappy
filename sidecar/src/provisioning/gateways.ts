@@ -85,21 +85,42 @@ export interface NetworkProbe {
   isOnline(): Promise<boolean>;
 }
 
+/** Coarse progress for an `lms get` download (it announces no byte total up front). */
+export interface LmStudioDownloadProgress {
+  downloadedBytes: number;
+  totalBytes: number;
+}
+
+export interface LmStudioDownloadOptions {
+  /** Reports coarse progress so the shared provisioning progress bar can advance. */
+  onProgress?: (progress: LmStudioDownloadProgress) => void;
+  /** Polled between steps so a cancelled run can stop starting new work. */
+  isCancelled?: () => boolean;
+  /**
+   * The manifest's estimated model size, so the gateway (which `lms get` never
+   * gives a byte total) can report progress against a stable denominator.
+   */
+  estimatedTotalBytes?: number;
+}
+
 /**
- * Detects and installs the LM Studio vendor app (ADR-0002). Provisioning installs
- * it only if missing, and reuses its existing model copy when present so gigabytes
- * already on disk aren't re-downloaded (ADR-0009).
+ * Detects and installs the LM Studio vendor app (ADR-0002), and drives its own
+ * model downloader (`lms get`). Provisioning installs the app only if missing, and
+ * downloads a model only if LM Studio doesn't already hold it - so gigabytes already
+ * on disk aren't re-fetched (ADR-0009). Unlike file artifacts, an LM Studio model is
+ * a multi-file MLX directory LM Studio manages itself, so it is fetched by
+ * `downloadModel` and its presence is checked by `hasModel` rather than by pinning
+ * and checksum-verifying individual files.
  */
 export interface LmStudioGateway {
   /** Whether the LM Studio app is already installed. */
   isInstalled(): Promise<boolean>;
   /** Installs LM Studio. Called only when `isInstalled()` is false. */
   install(): Promise<void>;
-  /**
-   * If LM Studio already holds a usable copy of the artifact, returns its absolute
-   * path so Provisioning can reuse it instead of downloading; otherwise undefined.
-   */
-  locateExistingCopy(artifactId: string): Promise<string | undefined>;
+  /** Whether LM Studio already holds the given model (so the download can be skipped). */
+  hasModel(modelIdentifier: string): Promise<boolean>;
+  /** Downloads a model via LM Studio's own downloader (`lms get`). */
+  downloadModel(modelIdentifier: string, options?: LmStudioDownloadOptions): Promise<void>;
 }
 
 /** All the gateways Provisioning depends on, injected together. */

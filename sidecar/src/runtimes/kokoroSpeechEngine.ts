@@ -5,11 +5,11 @@
  * process - but it still sits behind an injectable seam so the Endpoint Contract
  * tests can stub it (spec Seam 1) without shipping multi-gigabyte weights.
  *
- * This slice wires the seam and the deferred (not-ready) engine; the real
- * onnxruntime-node inference lands with Provisioning (issue 06), which downloads
- * and verifies the Kokoro weights. Until then `isReady()` is false and the
- * Provider answers "not ready", exactly as it must for a Runtime whose weights
- * are absent (spec ADR-0006, ADR-0009).
+ * This module owns the seam interface, Kokoro's voice list + validation, and the
+ * deferred (not-ready / no-op synthesis) engine used as a test double. The real
+ * in-process onnxruntime-node synthesis engine lives in `nodeKokoroSpeechEngine.ts`
+ * and is what the Sidecar wires in production; both implement this seam, so the
+ * Provider depends only on the interface here.
  */
 
 /** A request to synthesize one chunk of text (typically one sentence). */
@@ -87,20 +87,19 @@ export function isKnownKokoroVoice(voice: string): boolean {
 }
 
 /**
- * The engine shipped in this slice: always not-ready. It stands in for the real
- * onnxruntime-node engine until Provisioning (issue 06) downloads the weights, so
- * local `/tts` answers "not ready" rather than pretending to synthesize.
+ * A deferred, always-not-ready engine used as a test double where synthesis isn't
+ * the subject (e.g. readiness/routing tests). Production uses the real engine in
+ * `nodeKokoroSpeechEngine.ts`.
  */
 export function createDeferredKokoroSpeechEngine(): KokoroSpeechEngine {
   return createKokoroSpeechEngine(() => false);
 }
 
 /**
- * A Kokoro engine whose readiness is driven by whether its weights are provisioned
- * and verified (ADR-0009), so `/tts` and `/status` agree on one signal. The actual
- * onnxruntime-node synthesis is still a follow-up: `synthesize` rejects with
- * `SpeechEngineNotReadyError` until that engine is wired, so a request never
- * pretends to produce audio. `isReady` flips to true only once the weights verify.
+ * A no-op-synthesis engine whose readiness is driven by the injected predicate. Its
+ * `synthesize` rejects with `SpeechEngineNotReadyError`, so it is only useful as a
+ * stand-in for readiness/status wiring - the real audio-producing engine is
+ * `createNodeKokoroSpeechEngine` in `nodeKokoroSpeechEngine.ts`.
  */
 export function createKokoroSpeechEngine(isReady: () => boolean): KokoroSpeechEngine {
   return {

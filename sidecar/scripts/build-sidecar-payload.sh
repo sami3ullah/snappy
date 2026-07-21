@@ -50,11 +50,11 @@ OUTPUT_DIR="${1:-${REPO_DIR}/build/sidecar-payload}"
 BUNDLE_ENTRY="${SIDECAR_DIR}/src/index.ts"
 BUNDLE_NAME="snappy-sidecar.mjs"
 
-# Native modules that must stay external to the JS bundle: their .node/dylib files
-# live in node_modules and are dlopen'd at runtime. `onnxruntime-node` is listed
-# ahead of its arrival so the Kokoro synth follow-up needs no change here - marking
-# an absent module external is a no-op.
-NATIVE_EXTERNAL_MODULES=(sharp onnxruntime-node)
+# Modules that must stay external to the JS bundle rather than be inlined by bun:
+#   - sharp / onnxruntime-node: native .node/dylib addons dlopen'd at runtime.
+#   - phonemizer: ships an espeak-ng wasm asset it loads from its own package dir.
+# All three are installed into the sibling node_modules (Step 3) and resolved there.
+NATIVE_EXTERNAL_MODULES=(sharp onnxruntime-node phonemizer)
 
 # ── Preconditions ────────────────────────────────────────────────────────────
 
@@ -110,22 +110,36 @@ cp -R "${DEPENDENCY_STAGING_DIR}/node_modules" "${OUTPUT_DIR}/node_modules"
 # packages it skips (e.g. @img/sharp-linux-*); prune them so the payload is tidy.
 find "${OUTPUT_DIR}/node_modules" -type d -empty -delete
 
-# ── Step 4: Bundle the whisper.cpp Metal binary (if provided) ────────────────
-# We own and ship whisper-server (ADR-0010); the weights come from Provisioning.
-# It is optional at this layer so a dev build without the binary still succeeds.
-
-if [ -n "${SNAPPY_WHISPER_SERVER_SRC:-}" ]; then
-    if [ ! -x "${SNAPPY_WHISPER_SERVER_SRC}" ]; then
-        echo "❌ SNAPPY_WHISPER_SERVER_SRC is set but not an executable file: ${SNAPPY_WHISPER_SERVER_SRC}"
-        exit 1
-    fi
-    echo "📦 Bundling whisper-server from ${SNAPPY_WHISPER_SERVER_SRC}…"
-    cp "${SNAPPY_WHISPER_SERVER_SRC}" "${OUTPUT_DIR}/whisper-server"
-    chmod +x "${OUTPUT_DIR}/whisper-server"
-else
-    echo "⚠️  No whisper-server binary provided (set SNAPPY_WHISPER_SERVER_SRC to bundle it)."
-    echo "    Local Transcription will report 'not ready' in this build."
+# onnxruntime-node ships prebuilt binaries for every platform in one package
+# (bin/napi-v6/{darwin,linux,win32}/{x64,arm64}). Keep only darwin/arm64: the others
+# are dead weight AND would break release signing, since release.sh runs `codesign`
+# over every *.node and a non-Mach-O (Linux/Windows) binary fails to sign.
+ONNX_BIN_DIR="${OUTPUT_DIR}/node_modules/onnxruntime-node/bin/napi-v6"
+if [ -d "${ONNX_BIN_DIR}" ]; then
+    find "${ONNX_BIN_DIR}" -mindepth 1 -maxdepth 1 -type d ! -name darwin -exec rm -rf {} +
+    find "${ONNX_BIN_DIR}/darwin" -mindepth 1 -maxdepth 1 -type d ! -name arm64 -exec rm -rf {} + 2>/dev/null || true
 fi
+
+# ── Step 4: Bundle the whisper.cpp Metal binary ──────────────────────────────
+# We own and ship whisper-server (ADR-0010); the weights come from Provisioning.
+# whisper.cpp is source-only on macOS (no hosted prebuilt Metal binary exists), so
+# if a prebuilt copy isn't supplied via SNAPPY_WHISPER_SERVER_SRC we compile it here
+# from the pinned source. Either way the payload always ships whisper-server, so
+# local Transcription works out of the box once its weights download.
+
+WHISPER_SERVER_SRC="${SNAPPY_WHISPER_SERVER_SRC:-}"
+if [ -z "${WHISPER_SERVER_SRC}" ]; then
+    echo "📦 No whisper-server provided - building it from pinned source…"
+    WHISPER_SERVER_SRC="${OUTPUT_DIR}/../whisper-server-build/whisper-server"
+    bash "${SIDECAR_DIR}/scripts/build-whisper-server.sh" "${WHISPER_SERVER_SRC}"
+fi
+if [ ! -x "${WHISPER_SERVER_SRC}" ]; then
+    echo "❌ whisper-server is not an executable file: ${WHISPER_SERVER_SRC}"
+    exit 1
+fi
+echo "📦 Bundling whisper-server from ${WHISPER_SERVER_SRC}…"
+cp "${WHISPER_SERVER_SRC}" "${OUTPUT_DIR}/whisper-server"
+chmod +x "${OUTPUT_DIR}/whisper-server"
 
 # The Kokoro ONNX runtime (onnxruntime-node) ships automatically via Step 3's
 # node_modules once the synth follow-up adds it as a dependency - no change here.

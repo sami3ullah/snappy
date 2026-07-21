@@ -24,8 +24,8 @@ import { isArtifactVerified } from "./verify.js";
  * so a half-provisioned model is never reported ready (ADR-0006 health).
  */
 
-/** How a single artifact ended up satisfied (or not). */
-export type ArtifactOutcome = "downloaded" | "already-present" | "reused" | "failed";
+/** How a single artifact (or LM Studio model) ended up satisfied (or not). */
+export type ArtifactOutcome = "downloaded" | "already-present" | "failed";
 
 export interface ArtifactResult {
   artifactId: string;
@@ -163,8 +163,13 @@ export class ProvisioningOrchestrator {
     if (runtime === undefined) {
       return false;
     }
+    // An LM Studio-managed model is "provisioned" when LM Studio holds it - there
+    // are no pinned files on disk for us to checksum (LM Studio owns that store).
+    if (runtime.lmStudioModel !== undefined) {
+      return this.gateways.lmStudio.hasModel(runtime.lmStudioModel.modelIdentifier);
+    }
     for (const artifact of runtime.artifacts) {
-      if ((await this.resolveVerifiedArtifactPath(runtime, artifact)) === undefined) {
+      if (!(await isArtifactVerified(this.gateways.fileSystem, this.managedPathFor(artifact), artifact))) {
         return false;
       }
     }
@@ -175,8 +180,19 @@ export class ProvisioningOrchestrator {
     runtime: ProvisionableRuntime,
     runContext: ProvisioningRunContext,
   ): Promise<RuntimeResult> {
-    const artifactResults: ArtifactResult[] = [];
+    // The LM Studio Runtime provisions its model through LM Studio's own downloader
+    // rather than the file-download path (its MLX model is a multi-file directory
+    // LM Studio manages itself).
+    if (runtime.lmStudioModel !== undefined) {
+      const modelResult = await this.provisionLmStudioModel(runtime, runtime.lmStudioModel, runContext);
+      return {
+        runtimeId: runtime.id,
+        ready: modelResult.outcome !== "failed",
+        artifacts: [modelResult],
+      };
+    }
 
+    const artifactResults: ArtifactResult[] = [];
     for (const artifact of runtime.artifacts) {
       artifactResults.push(await this.provisionArtifact(runtime, artifact, runContext));
     }
@@ -186,6 +202,55 @@ export class ProvisioningOrchestrator {
       ready: artifactResults.every((result) => result.outcome !== "failed"),
       artifacts: artifactResults,
     };
+  }
+
+  /**
+   * Provisions the LM Studio-managed model via `lms get`, skipping the download if
+   * LM Studio already holds it (idempotent re-run). Modeled as a single synthetic
+   * `ArtifactResult` keyed by the model identifier so the RuntimeResult and progress
+   * reporting keep the same shape as the file-artifact path.
+   */
+  private async provisionLmStudioModel(
+    runtime: ProvisionableRuntime,
+    model: NonNullable<ProvisionableRuntime["lmStudioModel"]>,
+    runContext: ProvisioningRunContext,
+  ): Promise<ArtifactResult> {
+    try {
+      if (await this.gateways.lmStudio.hasModel(model.modelIdentifier)) {
+        this.reportModelComplete(runtime, model, runContext);
+        return { artifactId: model.modelIdentifier, outcome: "already-present" };
+      }
+      await this.gateways.lmStudio.downloadModel(model.modelIdentifier, {
+        isCancelled: runContext.isCancelled,
+        estimatedTotalBytes: model.estimatedSizeBytes,
+        onProgress: runContext.onProgress
+          ? (progress) =>
+              runContext.onProgress!({
+                runtimeId: runtime.id,
+                artifactId: model.modelIdentifier,
+                downloadedBytes: progress.downloadedBytes,
+                totalBytes: progress.totalBytes,
+              })
+          : undefined,
+      });
+      return { artifactId: model.modelIdentifier, outcome: "downloaded" };
+    } catch (error) {
+      return { artifactId: model.modelIdentifier, outcome: "failed", error: String(error) };
+    }
+  }
+
+  /** Emits a full-progress event for an LM Studio model already held (no download). */
+  private reportModelComplete(
+    runtime: ProvisionableRuntime,
+    model: NonNullable<ProvisionableRuntime["lmStudioModel"]>,
+    runContext: ProvisioningRunContext,
+  ): void {
+    runContext.onProgress?.({
+      runtimeId: runtime.id,
+      artifactId: model.modelIdentifier,
+      downloadedBytes: model.estimatedSizeBytes,
+      totalBytes: model.estimatedSizeBytes,
+    });
   }
 
   private async provisionArtifact(
@@ -201,13 +266,6 @@ export class ProvisioningOrchestrator {
       if (await isArtifactVerified(this.gateways.fileSystem, managedPath, artifact)) {
         this.reportArtifactComplete(runtime, artifact, runContext);
         return { artifactId: artifact.id, outcome: "already-present", resolvedPath: managedPath };
-      }
-
-      // Reuse an existing LM Studio copy rather than re-downloading gigabytes.
-      const reusedPath = await this.locateReusableCopy(runtime, artifact);
-      if (reusedPath !== undefined) {
-        this.reportArtifactComplete(runtime, artifact, runContext);
-        return { artifactId: artifact.id, outcome: "reused", resolvedPath: reusedPath };
       }
 
       await downloadArtifact({
@@ -242,44 +300,6 @@ export class ProvisioningOrchestrator {
       downloadedBytes: artifact.sizeBytes,
       totalBytes: artifact.sizeBytes,
     });
-  }
-
-  /**
-   * Resolves the usable, verified path for an artifact, or undefined if it isn't
-   * provisioned. Checks the managed copy first, then a reusable LM Studio copy.
-   */
-  private async resolveVerifiedArtifactPath(
-    runtime: ProvisionableRuntime,
-    artifact: PinnedArtifact,
-  ): Promise<string | undefined> {
-    const managedPath = this.managedPathFor(artifact);
-    if (await isArtifactVerified(this.gateways.fileSystem, managedPath, artifact)) {
-      return managedPath;
-    }
-    return this.locateReusableCopy(runtime, artifact);
-  }
-
-  /**
-   * If this Runtime uses LM Studio and LM Studio already holds a copy of the
-   * artifact that verifies against the pinned checksum, returns its path so
-   * Provisioning can reuse it instead of downloading (ADR-0009). Only LM Studio
-   * Runtimes have an external copy to reuse.
-   */
-  private async locateReusableCopy(
-    runtime: ProvisionableRuntime,
-    artifact: PinnedArtifact,
-  ): Promise<string | undefined> {
-    if (!runtime.requiresLmStudioApp) {
-      return undefined;
-    }
-    const existingCopyPath = await this.gateways.lmStudio.locateExistingCopy(artifact.id);
-    if (existingCopyPath === undefined) {
-      return undefined;
-    }
-    if (await isArtifactVerified(this.gateways.fileSystem, existingCopyPath, artifact)) {
-      return existingCopyPath;
-    }
-    return undefined;
   }
 
   private managedPathFor(artifact: PinnedArtifact): string {

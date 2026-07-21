@@ -6,14 +6,16 @@ import { makeFakeGateways, sha256Hex } from "./provisioningFakes.js";
 
 /**
  * Seam-3 tests for the orchestrator (ADR-0009): idempotent per-Runtime recovery,
- * reuse of an existing LM Studio copy, failure isolation, and the ready/not-ready
+ * the LM Studio `lms get` model path, failure isolation, and the ready/not-ready
  * signal - all with the network/filesystem/disk/process layers stubbed.
  */
 
 const MODELS_DIR = "/appsupport/Snappy/models";
 
-// Bodies for a two-Runtime test manifest.
-const QWEN_BODY = new Uint8Array([1, 2, 3, 4]);
+// The LM Studio model is provisioned via `lms get` (no pinned files); Kokoro is a
+// file artifact fetched by the download path.
+const QWEN_MODEL_ID = "test-org/qwen3-vl";
+const QWEN_ESTIMATED_BYTES = 4096;
 const KOKORO_BODY = new Uint8Array([5, 6, 7, 8, 9]);
 
 const TEST_MANIFEST: ProvisionableRuntime[] = [
@@ -21,17 +23,13 @@ const TEST_MANIFEST: ProvisionableRuntime[] = [
     id: "lmStudio",
     displayName: "Reasoning",
     requiresLmStudioApp: true,
-    artifacts: [
-      {
-        id: "qwen3-vl-8b",
-        displayName: "Qwen",
-        relativePath: "lmstudio/qwen.gguf",
-        url: "https://models.snappy.local/qwen.gguf",
-        sha256: sha256Hex(QWEN_BODY),
-        sizeBytes: QWEN_BODY.byteLength,
-        version: "1.0",
-      },
-    ],
+    artifacts: [],
+    lmStudioModel: {
+      modelIdentifier: QWEN_MODEL_ID,
+      displayName: "Qwen",
+      version: "1.0",
+      estimatedSizeBytes: QWEN_ESTIMATED_BYTES,
+    },
   },
   {
     id: "kokoro",
@@ -53,7 +51,6 @@ const TEST_MANIFEST: ProvisionableRuntime[] = [
 
 function makeOrchestrator(overrides?: Parameters<typeof makeFakeGateways>[0]) {
   const fakes = makeFakeGateways(overrides);
-  fakes.download.setBody("https://models.snappy.local/qwen.gguf", QWEN_BODY);
   fakes.download.setBody("https://models.snappy.local/kokoro.onnx", KOKORO_BODY);
   const orchestrator = new ProvisioningOrchestrator({
     gateways: fakes.gateways,
@@ -99,10 +96,23 @@ describe("ProvisioningOrchestrator.provision", () => {
     expect(download.calls.length).toBe(callsAfterFirstRun);
   });
 
+  it("provisions the LM Studio model via `lms get` and reports ready", async () => {
+    const { orchestrator, lmStudio } = makeOrchestrator();
+
+    const result = await orchestrator.provision(["lmStudio"]);
+
+    expect(result.ok).toBe(true);
+    expect(result.runtimes[0]).toMatchObject({ runtimeId: "lmStudio", ready: true });
+    expect(result.runtimes[0].artifacts[0]).toMatchObject({
+      artifactId: QWEN_MODEL_ID,
+      outcome: "downloaded",
+    });
+    expect(lmStudio.downloadCalls).toEqual([QWEN_MODEL_ID]);
+  });
+
   it("retries only the failed Runtime on re-run", async () => {
     // First run: Kokoro's body is missing from the server, so only it fails.
     const fakes = makeFakeGateways();
-    fakes.download.setBody("https://models.snappy.local/qwen.gguf", QWEN_BODY);
     // Note: kokoro body intentionally NOT set yet -> its download throws.
     const orchestrator = new ProvisioningOrchestrator({
       gateways: fakes.gateways,
@@ -115,31 +125,28 @@ describe("ProvisioningOrchestrator.provision", () => {
     expect(firstRun.runtimes.find((r) => r.runtimeId === "lmStudio")?.ready).toBe(true);
     expect(firstRun.runtimes.find((r) => r.runtimeId === "kokoro")?.ready).toBe(false);
 
-    const qwenCallsAfterFirstRun = fakes.download.calls.filter((c) => c.url.includes("qwen")).length;
+    const lmStudioDownloadsAfterFirstRun = fakes.lmStudio.downloadCalls.length;
 
-    // Fix the server, re-run: Qwen is already provisioned (skipped), only Kokoro retries.
+    // Fix the server, re-run: Qwen is already held by LM Studio (skipped), only Kokoro retries.
     fakes.download.setBody("https://models.snappy.local/kokoro.onnx", KOKORO_BODY);
     const secondRun = await orchestrator.provision(["lmStudio", "kokoro"]);
 
     expect(secondRun.ok).toBe(true);
-    const qwenCallsTotal = fakes.download.calls.filter((c) => c.url.includes("qwen")).length;
-    expect(qwenCallsTotal).toBe(qwenCallsAfterFirstRun); // no new Qwen downloads
+    // No new `lms get` for Qwen on the second run - LM Studio already holds it.
+    expect(fakes.lmStudio.downloadCalls.length).toBe(lmStudioDownloadsAfterFirstRun);
   });
 
-  it("reuses an existing LM Studio copy instead of downloading", async () => {
-    const { orchestrator, download, fileSystem, lmStudio } = makeOrchestrator();
-    // LM Studio already has a verified copy of Qwen elsewhere on disk.
-    const existingCopyPath = "/Users/me/.lmstudio/models/qwen.gguf";
-    fileSystem.seedFile(existingCopyPath, QWEN_BODY);
-    lmStudio.seedExistingCopy("qwen3-vl-8b", existingCopyPath);
+  it("skips the `lms get` download when LM Studio already holds the model", async () => {
+    const { orchestrator, lmStudio } = makeOrchestrator();
+    // LM Studio already holds the model (e.g. from a prior install).
+    lmStudio.seedHeldModel(QWEN_MODEL_ID);
 
     const result = await orchestrator.provision(["lmStudio"]);
 
     expect(result.ok).toBe(true);
-    expect(result.runtimes[0].artifacts[0].outcome).toBe("reused");
-    expect(result.runtimes[0].artifacts[0].resolvedPath).toBe(existingCopyPath);
-    // The network was never used for Qwen.
-    expect(download.calls.filter((c) => c.url.includes("qwen"))).toHaveLength(0);
+    expect(result.runtimes[0].artifacts[0].outcome).toBe("already-present");
+    // `lms get` was never invoked.
+    expect(lmStudio.downloadCalls).toHaveLength(0);
   });
 
   it("forwards per-artifact progress tagged with the Runtime", async () => {
@@ -168,11 +175,9 @@ describe("ProvisioningOrchestrator.provision", () => {
     expect(lastDownloadedBytes).toBe(KOKORO_BODY.byteLength);
   });
 
-  it("reports full progress for a reused LM Studio copy", async () => {
-    const { orchestrator, fileSystem, lmStudio } = makeOrchestrator();
-    const existingCopyPath = "/Users/me/.lmstudio/models/qwen.gguf";
-    fileSystem.seedFile(existingCopyPath, QWEN_BODY);
-    lmStudio.seedExistingCopy("qwen3-vl-8b", existingCopyPath);
+  it("reports full progress when LM Studio already holds the model so a re-run reaches 100%", async () => {
+    const { orchestrator, lmStudio } = makeOrchestrator();
+    lmStudio.seedHeldModel(QWEN_MODEL_ID);
 
     let lastDownloadedBytes = 0;
     await orchestrator.provision(["lmStudio"], {
@@ -181,7 +186,7 @@ describe("ProvisioningOrchestrator.provision", () => {
       },
     });
 
-    expect(lastDownloadedBytes).toBe(QWEN_BODY.byteLength);
+    expect(lastDownloadedBytes).toBe(QWEN_ESTIMATED_BYTES);
   });
 });
 
@@ -202,5 +207,15 @@ describe("ProvisioningOrchestrator.isRuntimeProvisioned", () => {
     fileSystem.seedFile(`${MODELS_DIR}/kokoro/kokoro.onnx`, new Uint8Array([0, 0, 0]));
 
     expect(await orchestrator.isRuntimeProvisioned("kokoro")).toBe(false);
+  });
+
+  it("tracks the LM Studio model via LM Studio's own store, not on-disk files", async () => {
+    const { orchestrator, lmStudio } = makeOrchestrator();
+
+    expect(await orchestrator.isRuntimeProvisioned("lmStudio")).toBe(false);
+
+    lmStudio.seedHeldModel(QWEN_MODEL_ID);
+
+    expect(await orchestrator.isRuntimeProvisioned("lmStudio")).toBe(true);
   });
 });

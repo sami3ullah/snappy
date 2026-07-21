@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -8,12 +9,14 @@ import type {
   DiskSpaceProbe,
   DownloadStream,
   FileSystemGateway,
+  LmStudioDownloadOptions,
   LmStudioGateway,
   NetworkProbe,
   ProvisioningGateways,
   RangeDownloadGateway,
   ResumeFrom,
 } from "./gateways.js";
+import { ensureLmStudioInitialized, resolveLmsExecutablePath } from "../runtimes/lmStudioCli.js";
 
 /**
  * The real, Node-backed implementations of the Provisioning gateways. These are
@@ -161,9 +164,14 @@ class NodeNetworkProbe implements NetworkProbe {
 }
 
 /**
- * Detects LM Studio and its model directory. Installing LM Studio programmatically
- * is a packaging concern (ADR-0002/0010) not yet wired; until then `install()`
- * throws a clear, actionable error so the failure is legible rather than silent.
+ * Detects, installs, and drives LM Studio and its model store (ADR-0002). Like the
+ * other node gateways this is an intentionally thin edge over real effects (app
+ * detection, a Homebrew cask install, and the `lms` CLI) with no unit tests of its
+ * own - the Provisioning logic above it is tested against the fakes.
+ *
+ * LM Studio keeps downloaded models under `~/.lmstudio/models/<owner>/<repo>/`, so
+ * `hasModel` checks for that directory rather than pinning/checksumming files, and
+ * `downloadModel` shells out to `lms get` (LM Studio's own downloader).
  */
 class NodeLmStudioGateway implements LmStudioGateway {
   private readonly lmStudioModelsDirectory = path.join(os.homedir(), ".lmstudio", "models");
@@ -185,38 +193,162 @@ class NodeLmStudioGateway implements LmStudioGateway {
   }
 
   async install(): Promise<void> {
-    throw new Error(
-      "Automatic LM Studio install is not available yet - install LM Studio from lmstudio.ai, then retry.",
-    );
+    // Homebrew's cask is the most reliable non-interactive install and is present on
+    // most macOS developer machines. If it isn't available, fail with a clear,
+    // actionable message rather than leaving a half-installed state.
+    if (!(await commandExists("brew"))) {
+      throw new Error(
+        "Automatic LM Studio install requires Homebrew. Install LM Studio from lmstudio.ai, then retry.",
+      );
+    }
+    await runCommandToCompletion("brew", ["install", "--cask", "lm-studio"]);
   }
 
-  async locateExistingCopy(artifactId: string): Promise<string | undefined> {
-    // Best-effort reuse: look for a file whose name contains the artifact id under
-    // LM Studio's models directory, so an existing copy isn't re-downloaded.
-    try {
-      const candidate = await findFileContaining(this.lmStudioModelsDirectory, artifactId);
-      return candidate;
-    } catch {
-      return undefined;
+  async hasModel(modelIdentifier: string): Promise<boolean> {
+    // LM Studio stores a model under models/<owner>/<repo>/. Derive <owner>/<repo>
+    // from the identifier, which may be a full HF URL or a bare "owner/repo".
+    const pathSegments = modelIdentifier
+      .split("/")
+      .filter((segment) => segment.length > 0 && !segment.includes(":"));
+    const ownerRepo = pathSegments.slice(-2);
+    if (ownerRepo.length < 2) {
+      return false;
     }
+    const modelDirectory = path.join(this.lmStudioModelsDirectory, ...ownerRepo);
+    try {
+      const entries = await fs.readdir(modelDirectory);
+      // A download in progress leaves `downloading_*.part` files - not yet usable.
+      if (entries.some((entry) => entry.startsWith("downloading_"))) {
+        return false;
+      }
+      // A GGUF is a single self-contained file, so its presence alone means complete.
+      if (entries.some((entry) => entry.endsWith(".gguf"))) {
+        return true;
+      }
+      // A safetensors model is NOT loadable from weight shards alone: LM Studio needs
+      // its `config.json` (and tokenizer/index) to index and load it. An interrupted
+      // download that fetched only the shards must count as not-present - otherwise it
+      // reports "ready" and then fails at request time (HTTP 400), and a re-download is
+      // wrongly skipped. Require both a weight file and `config.json`.
+      const hasWeightShard = entries.some((entry) => entry.endsWith(".safetensors"));
+      const hasConfig = entries.includes("config.json");
+      return hasWeightShard && hasConfig;
+    } catch {
+      return false;
+    }
+  }
+
+  async downloadModel(modelIdentifier: string, options?: LmStudioDownloadOptions): Promise<void> {
+    const estimatedTotalBytes = options?.estimatedTotalBytes ?? 0;
+    options?.onProgress?.({ downloadedBytes: 0, totalBytes: estimatedTotalBytes });
+
+    // LM Studio must be run once before any `lms` command works; do that invisibly.
+    await ensureLmStudioInitialized();
+
+    // `lms get <repo> --yes` downloads and indexes the model non-interactively.
+    // `lms get` prints a percentage as it runs; parse it best-effort to advance the
+    // shared progress bar against the manifest's estimated size (its only stable
+    // denominator, since `lms get` never announces a byte total).
+    await runLmsGet(modelIdentifier, {
+      isCancelled: options?.isCancelled,
+      onPercent: (percent) => {
+        options?.onProgress?.({
+          downloadedBytes: Math.round((percent / 100) * estimatedTotalBytes),
+          totalBytes: estimatedTotalBytes,
+        });
+      },
+    });
+
+    options?.onProgress?.({ downloadedBytes: estimatedTotalBytes, totalBytes: estimatedTotalBytes });
   }
 }
 
-/** Recursively finds the first file under `directory` whose name includes `fileNameFragment`. */
-async function findFileContaining(directory: string, fileNameFragment: string): Promise<string | undefined> {
-  const entries = await fs.readdir(directory, { withFileTypes: true });
-  for (const entry of entries) {
-    const entryPath = path.join(directory, entry.name);
-    if (entry.isDirectory()) {
-      const found = await findFileContaining(entryPath, fileNameFragment).catch(() => undefined);
-      if (found !== undefined) {
-        return found;
+/** Whether an executable is resolvable on PATH (used to gate the Homebrew install). */
+async function commandExists(command: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn("command", ["-v", command], { stdio: "ignore", shell: true });
+    child.on("error", () => resolve(false));
+    child.on("exit", (code) => resolve(code === 0));
+  });
+}
+
+/** Runs a command to completion, rejecting on a non-zero exit or spawn error. */
+async function runCommandToCompletion(command: string, args: string[]): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(command, args, { stdio: "ignore" });
+    child.on("error", reject);
+    child.on("exit", (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`${command} ${args.join(" ")} exited with code ${code ?? "unknown"}`));
       }
-    } else if (entry.name.includes(fileNameFragment)) {
-      return entryPath;
-    }
-  }
-  return undefined;
+    });
+  });
+}
+
+/**
+ * Runs `lms get <modelIdentifier> --yes`, forwarding parsed progress percentages and
+ * killing the child if the run is cancelled. Rejects on a non-zero exit.
+ */
+async function runLmsGet(
+  modelIdentifier: string,
+  options: { isCancelled?: () => boolean; onPercent?: (percent: number) => void },
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    // Resolve the `lms` binary directly (in-bundle if not bootstrapped) so the
+    // download works headless right after install, with no GUI launch.
+    const child = spawn(resolveLmsExecutablePath(), ["get", modelIdentifier, "--yes"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    // Poll for cancellation and terminate the download child if the run is aborted.
+    const cancellationTimer = setInterval(() => {
+      if (options.isCancelled?.()) {
+        child.kill("SIGTERM");
+      }
+    }, 500);
+
+    // Keep the tail of the child's output so a non-zero exit reports *why* it
+    // failed (e.g. "daemon is not running") instead of just an opaque exit code.
+    let outputTail = "";
+    const captureOutput = (chunk: Buffer) => {
+      outputTail = (outputTail + chunk.toString()).slice(-2000);
+    };
+    const parsePercent = (chunk: Buffer) => {
+      const match = /(\d{1,3})(?:\.\d+)?%/.exec(chunk.toString());
+      if (match !== null) {
+        options.onPercent?.(Math.min(100, Number.parseInt(match[1], 10)));
+      }
+    };
+    child.stdout?.on("data", (chunk: Buffer) => {
+      captureOutput(chunk);
+      parsePercent(chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      captureOutput(chunk);
+      parsePercent(chunk);
+    });
+
+    child.on("error", (error) => {
+      clearInterval(cancellationTimer);
+      reject(error);
+    });
+    child.on("exit", (code) => {
+      clearInterval(cancellationTimer);
+      if (code === 0) {
+        resolve();
+      } else {
+        // Strip ANSI escapes/spinner noise so the surfaced error is readable.
+        const cleanedOutput = outputTail.replace(/\[[0-9;?]*[A-Za-z]/g, "").replace(/[⧗⠙⠦⠧⠹⠸⠇⠏⠋⠴⠼⠶]/g, "").trim();
+        reject(
+          new Error(
+            `lms get ${modelIdentifier} exited with code ${code ?? "unknown"}${cleanedOutput ? `: ${cleanedOutput.slice(-500)}` : ""}`,
+          ),
+        );
+      }
+    });
+  });
 }
 
 /** Assembles the real gateway set for production use in the Sidecar entry point. */

@@ -4,6 +4,7 @@ import type {
   DiskSpaceProbe,
   DownloadStream,
   FileSystemGateway,
+  LmStudioDownloadOptions,
   LmStudioGateway,
   NetworkProbe,
   ProvisioningGateways,
@@ -181,14 +182,20 @@ export class FakeNetworkProbe implements NetworkProbe {
 export class FakeLmStudioGateway implements LmStudioGateway {
   installed: boolean;
   installCallCount = 0;
-  private readonly existingCopies = new Map<string, string>();
+  /** Model identifiers LM Studio currently holds. */
+  private readonly heldModels = new Set<string>();
+  /** Records every `downloadModel` call so tests can assert the network was (not) hit. */
+  readonly downloadCalls: string[] = [];
+  /** Estimated total announced to `onProgress` for a download (matches the manifest). */
+  downloadTotalBytes = 5_800_000_000;
 
   constructor(options?: { installed?: boolean }) {
     this.installed = options?.installed ?? true;
   }
 
-  seedExistingCopy(artifactId: string, path: string): void {
-    this.existingCopies.set(artifactId, path);
+  /** Seeds a model as already held (so `downloadModel` is skipped as "already-present"). */
+  seedHeldModel(modelIdentifier: string): void {
+    this.heldModels.add(modelIdentifier);
   }
 
   async isInstalled(): Promise<boolean> {
@@ -200,8 +207,14 @@ export class FakeLmStudioGateway implements LmStudioGateway {
     this.installed = true;
   }
 
-  async locateExistingCopy(artifactId: string): Promise<string | undefined> {
-    return this.existingCopies.get(artifactId);
+  async hasModel(modelIdentifier: string): Promise<boolean> {
+    return this.heldModels.has(modelIdentifier);
+  }
+
+  async downloadModel(modelIdentifier: string, options?: LmStudioDownloadOptions): Promise<void> {
+    this.downloadCalls.push(modelIdentifier);
+    options?.onProgress?.({ downloadedBytes: this.downloadTotalBytes, totalBytes: this.downloadTotalBytes });
+    this.heldModels.add(modelIdentifier);
   }
 }
 

@@ -14,14 +14,20 @@
  * them in the Provider registry below; routing already follows the config.
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
+import { augmentPathForTools } from "./childProcessPath.js";
 import { readConfigFromEnvironment } from "./config.js";
 import { createCloudProviders } from "./providers/cloudProviders.js";
 import { createLocalReasoningProvider } from "./providers/localReasoningProvider.js";
 import { createLocalSpeechProvider } from "./providers/localSpeechProvider.js";
 import { createLocalTranscriptionProvider } from "./providers/localTranscriptionProvider.js";
-import { createKokoroSpeechEngine } from "./runtimes/kokoroSpeechEngine.js";
+import {
+  createNodeKokoroSpeechEngine,
+  defaultKokoroModelPath,
+  defaultKokoroVoicesDirectory,
+} from "./runtimes/nodeKokoroSpeechEngine.js";
 import {
   ChildRuntimeSupervisor,
   type ChildRuntimeId,
@@ -71,6 +77,11 @@ function resolveModelsDirectoryPath(configFilePath: string | undefined): string 
 }
 
 function main(): void {
+  // The Shell is a Finder-launched GUI app, so it (and this child Sidecar) inherit a
+  // minimal PATH. Repair it up front so the tools Provisioning shells out to - `brew`
+  // (to install LM Studio) and `lms` (to download/serve the model) - are found.
+  process.env.PATH = augmentPathForTools(process.env.PATH, os.homedir());
+
   const config = readConfigFromEnvironment(process.env);
 
   // Load the routing config once at boot, then keep it in a store the router
@@ -109,10 +120,15 @@ function main(): void {
     { pinStore: installedPinStore, catalog: MODEL_UPDATE_CATALOG },
   );
 
-  // The local Speech Runtime (Kokoro). Its readiness follows Provisioning; the
-  // real onnxruntime-node synthesis is a follow-up, so `/tts` local still answers
-  // "not ready" until that engine is wired (see kokoroSpeechEngine.ts).
-  const kokoroSpeechEngine = createKokoroSpeechEngine(() => provisioningController.isRuntimeReady("kokoro"));
+  // The local Speech Runtime (Kokoro): real onnxruntime-node synthesis in-process
+  // over the provisioned model + voice files. Its readiness follows Provisioning, so
+  // `/tts` local answers "not ready" until the weights verify (see
+  // nodeKokoroSpeechEngine.ts / kokoroSynthesis.ts).
+  const kokoroSpeechEngine = createNodeKokoroSpeechEngine({
+    modelPath: defaultKokoroModelPath(modelsDirectoryPath),
+    voicesDirectory: defaultKokoroVoicesDirectory(modelsDirectoryPath),
+    isReady: () => provisioningController.isRuntimeReady("kokoro"),
+  });
 
   // The local Transcription Runtime (whisper.cpp): a supervised child process
   // started lazily when Transcription is routed local (ADR-0003, ADR-0006). The
@@ -208,7 +224,18 @@ function main(): void {
   void installedPinStore
     .load()
     .then(() => provisioningController.refreshReadiness())
-    .then(() => reconcileChildRuntimes(routingConfigStore.current(), childRuntimeSupervisor));
+    .then(() => reconcileChildRuntimes(routingConfigStore.current(), childRuntimeSupervisor))
+    .catch((error) => {
+      // Never let a failure in one boot step silently prevent the child-Runtime
+      // reconcile: log it and still attempt to bring up the child Runtimes the
+      // current config needs (each start isolates its own failure).
+      console.error("[sidecar] boot readiness/reconcile step failed:", error);
+      void reconcileChildRuntimes(routingConfigStore.current(), childRuntimeSupervisor).catch(
+        (reconcileError) => {
+          console.error("[sidecar] child-Runtime reconcile failed:", reconcileError);
+        },
+      );
+    });
 
   server.listen(config.port, "127.0.0.1", () => {
     console.log(`[sidecar] Listening on http://127.0.0.1:${config.port}`);

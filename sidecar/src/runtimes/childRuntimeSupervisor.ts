@@ -66,20 +66,25 @@ export class ChildRuntimeSupervisor {
    * that is no longer desired. Lazy - a Runtime absent from `desiredRuntimeIds` is
    * never started. Idempotent - reconciling to the same set re-verifies health
    * without needless restarts.
+   *
+   * Desired Runtimes are started *concurrently*, not one after another. A slow or
+   * hanging start (e.g. LM Studio waiting out its health timeout because its model
+   * isn't downloaded yet) must never delay an unrelated Runtime that is ready to go
+   * (e.g. whisper, which comes up in ~1s). Each `ensureRuntimeReady` isolates its
+   * own failure, so running them together is safe.
    */
   async reconcile(desiredRuntimeIds: ReadonlySet<ChildRuntimeId>): Promise<void> {
     // Stop anything running that is no longer desired (e.g. Transcription switched
-    // back to cloud), freeing its memory.
-    for (const [runtimeId, state] of this.stateByRuntime) {
-      if (state !== "stopped" && !desiredRuntimeIds.has(runtimeId)) {
-        await this.stopRuntime(runtimeId);
-      }
-    }
+    // back to cloud), freeing its memory. Stops run concurrently for the same reason
+    // starts do: one Runtime's slow teardown shouldn't hold up the others.
+    const runtimesToStop = [...this.stateByRuntime]
+      .filter(([runtimeId, state]) => state !== "stopped" && !desiredRuntimeIds.has(runtimeId))
+      .map(([runtimeId]) => runtimeId);
+    await Promise.all(runtimesToStop.map((runtimeId) => this.stopRuntime(runtimeId)));
 
-    // Start (or re-verify) each desired Runtime.
-    for (const runtimeId of desiredRuntimeIds) {
-      await this.ensureRuntimeReady(runtimeId);
-    }
+    // Start (or re-verify) each desired Runtime concurrently so a slow one can't
+    // starve the others.
+    await Promise.all([...desiredRuntimeIds].map((runtimeId) => this.ensureRuntimeReady(runtimeId)));
   }
 
   /** Re-checks a running Runtime's health and updates its state; useful before routing. */

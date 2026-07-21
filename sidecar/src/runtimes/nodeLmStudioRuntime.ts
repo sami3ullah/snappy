@@ -3,6 +3,7 @@ import { once } from "node:events";
 import sharp from "sharp";
 
 import type { ChildRuntimeGateway, ChildRuntimeId } from "./childRuntimeSupervisor.js";
+import { ensureLmStudioInitialized, resolveLmsExecutablePath } from "./lmStudioCli.js";
 import type {
   DownscaleScreenshot,
   DownscaledScreenshot,
@@ -34,6 +35,15 @@ const STARTUP_HEALTH_POLL_INTERVAL_MS = 500;
 const HEALTH_PROBE_TIMEOUT_MS = 2_000;
 
 /**
+ * How long a single `lms` CLI command may run before it is killed and treated as
+ * failed. An unbounded `lms` call (a hung `server start`, or a `load` of a model
+ * that isn't downloaded) would otherwise block LM Studio's whole `start`, and the
+ * supervisor's reconcile with it. Bounding it means the Runtime cleanly reports
+ * "not ready" instead of hanging.
+ */
+const LMS_COMMAND_TIMEOUT_MS = 20_000;
+
+/**
  * The uniform factor screenshots are downscaled by before being sent to the model
  * (ADR-0005: "downscaled moderately"). Halving each dimension roughly quarters the
  * pixel count - a meaningful latency/memory win - while keeping enough detail for
@@ -45,6 +55,25 @@ const SCREENSHOT_DOWNSCALE_FACTOR = 0.5;
 export interface NodeLmStudioRuntimeOptions {
   /** The Model Slot (LM Studio model id) to ensure is loaded, e.g. "qwen3-vl-8b". */
   modelSlot: string;
+}
+
+/**
+ * Maps a Snappy Model Slot (as it appears in the routing config, e.g. "qwen3-vl-8b")
+ * to the fully-qualified key LM Studio addresses that model by (e.g. "qwen/qwen3-vl-8b").
+ *
+ * LM Studio's OpenAI endpoint rejects the bare slot with `invalid model identifier`
+ * ("No models loaded" / "Please specify a valid downloaded model, e.g. qwen/qwen3-vl-8b")
+ * unless that exact model happens to already be loaded. The qualified key both resolves
+ * reliably and JIT-loads the model on demand, so it works whether or not the model was
+ * preloaded. Only the shipped, provisionable model is mapped; any other slot falls
+ * through unchanged (it can't be routed to unless it's downloaded anyway).
+ */
+const LM_STUDIO_MODEL_KEY_BY_SLOT: Record<string, string> = {
+  "qwen3-vl-8b": "qwen/qwen3-vl-8b",
+};
+
+export function lmStudioModelKeyForSlot(modelSlot: string): string {
+  return LM_STUDIO_MODEL_KEY_BY_SLOT[modelSlot] ?? modelSlot;
 }
 
 /**
@@ -62,6 +91,8 @@ export function createNodeLmStudioRuntime(options: NodeLmStudioRuntimeOptions): 
       if (runtimeId !== "lmStudio") {
         throw new Error(`nodeLmStudioRuntime does not manage the ${runtimeId} Runtime`);
       }
+      // LM Studio must be run once before any `lms` command works; do that invisibly.
+      await ensureLmStudioInitialized();
       // Start LM Studio's headless server. `lms server start` is idempotent - if a
       // server is already running it returns promptly - so we don't track a child
       // process handle the way whisper does; LM Studio owns its own daemon.
@@ -69,8 +100,9 @@ export function createNodeLmStudioRuntime(options: NodeLmStudioRuntimeOptions): 
       // Load the selected Model Slot so the first `/chat` doesn't pay a cold JIT
       // load inside the request. Best-effort: if the model is already loaded (or
       // JIT loading is enabled) this is a quick no-op.
-      await runLmsCommand(["load", options.modelSlot]).catch((error) => {
-        console.warn(`[runtime:lmStudio] could not preload ${options.modelSlot}:`, error);
+      const modelKey = lmStudioModelKeyForSlot(options.modelSlot);
+      await runLmsCommand(["load", modelKey]).catch((error) => {
+        console.warn(`[runtime:lmStudio] could not preload ${modelKey}:`, error);
       });
       await waitUntilHealthy();
     },
@@ -95,13 +127,21 @@ export function createNodeLmStudioRuntime(options: NodeLmStudioRuntimeOptions): 
   const streamChatCompletion: StreamChatCompletion = async (
     request: OpenAiChatRequest,
   ): Promise<ReadableStream<Uint8Array>> => {
+    // Address the model by LM Studio's fully-qualified key, not the bare Snappy slot,
+    // which LM Studio's OpenAI endpoint rejects as an invalid model identifier.
+    const lmStudioRequest = { ...request, model: lmStudioModelKeyForSlot(request.model) };
     const response = await fetch(`${LM_STUDIO_BASE_URL}/v1/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(request),
+      body: JSON.stringify(lmStudioRequest),
     });
     if (!response.ok || response.body === null) {
-      throw new Error(`LM Studio chat completion failed: HTTP ${response.status}`);
+      // Include LM Studio's own error body: it carries the actual reason (e.g. the
+      // model isn't loaded, or an unsupported request), which a bare status code hides.
+      const errorBody = await response.text().catch(() => "");
+      throw new Error(
+        `LM Studio chat completion failed: HTTP ${response.status}${errorBody ? ` - ${errorBody}` : ""}`,
+      );
     }
     return response.body;
   };
@@ -140,12 +180,33 @@ function passthrough(screenshot: Screenshot): DownscaledScreenshot {
   return { base64Data: screenshot.base64Data, mediaType: screenshot.mediaType, scaleFactor: 1 };
 }
 
-/** Runs an `lms` CLI command to completion, rejecting on a non-zero exit. */
+/**
+ * Runs an `lms` CLI command to completion, rejecting on a non-zero exit. The call
+ * is bounded by `LMS_COMMAND_TIMEOUT_MS`: if the command doesn't exit in time it is
+ * killed and rejected, so a hung `lms` can never block LM Studio's `start` (and the
+ * child-Runtime reconcile) indefinitely.
+ */
 async function runLmsCommand(args: string[]): Promise<void> {
-  const child = spawn("lms", args, { stdio: "ignore" });
-  const [exitCode] = (await once(child, "exit")) as [number | null];
-  if (exitCode !== 0) {
-    throw new Error(`lms ${args.join(" ")} exited with code ${exitCode ?? "unknown"}`);
+  // Resolve `lms` directly (in-bundle if not bootstrapped) so the headless server
+  // can be driven right after install without a GUI launch.
+  const child = spawn(resolveLmsExecutablePath(), args, { stdio: "ignore" });
+
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    child.kill("SIGKILL");
+  }, LMS_COMMAND_TIMEOUT_MS);
+
+  try {
+    const [exitCode] = (await once(child, "exit")) as [number | null];
+    if (timedOut) {
+      throw new Error(`lms ${args.join(" ")} timed out after ${LMS_COMMAND_TIMEOUT_MS}ms`);
+    }
+    if (exitCode !== 0) {
+      throw new Error(`lms ${args.join(" ")} exited with code ${exitCode ?? "unknown"}`);
+    }
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
